@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#07060d" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="format-detection" content="telephone=no" />
+  <title>Administration — Sonora</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/assets/admin.css" />
+</head>
+<body>
+  <div class="glow glow-a" aria-hidden="true"></div>
+  <div class="glow glow-b" aria-hidden="true"></div>
+
+  <header class="topbar">
+    <a class="brand" href="/">
+      <img src="/icon.svg" alt="" />
+      <span>Sonora</span>
+      <em>Admin</em>
+    </a>
+    <div class="topbar-actions">
+      <a class="ghost-btn" href="/">Bibliothèque</a>
+      <button class="ghost-btn" id="logoutBtn" type="button">Déconnexion</button>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="login-view" id="loginView" hidden>
+      <form class="login-card" id="loginForm">
+        <img class="login-logo" src="/icon.svg" alt="" />
+        <h1>Administration</h1>
+        <p>Entre le mot de passe d'administration, affiché au démarrage du serveur Sonora (différent du mot de passe d'écoute).</p>
+        <label class="field">
+          <span>Mot de passe</span>
+          <input id="loginPassword" type="password" autocomplete="current-password" required autofocus />
+        </label>
+        <button class="primary-btn" type="submit">Entrer</button>
+        <p class="login-error" id="loginError" role="alert"></p>
+      </form>
+    </section>
+
+    <section id="adminView" hidden>
+      <div class="hero">
+        <div>
+          <p class="eyebrow">Bibliothèque</p>
+          <h1>Gérer ma musique</h1>
+          <p class="hero-sub" id="musicDir">—</p>
+        </div>
+        <button class="primary-btn" id="rescanBtn" type="button">Actualiser le scan</button>
+      </div>
+
+      <div class="stats" id="stats">
+        <div class="stat"><span>Titres</span><strong id="statTracks">—</strong></div>
+        <div class="stat"><span>Albums</span><strong id="statAlbums">—</strong></div>
+        <div class="stat"><span>Artistes</span><strong id="statArtists">—</strong></div>
+        <div class="stat"><span>Taille</span><strong id="statSize">—</strong></div>
+        <div class="stat"><span>Dernier scan</span><strong id="statScan">—</strong></div>
+        <div class="stat"><span>FFmpeg</span><strong id="statFfmpeg">—</strong></div>
+      </div>
+
+      <section class="card upload-card">
+        <header class="card-head">
+          <div>
+            <h2>Ajouter des morceaux</h2>
+            <p>Glisse des fichiers ici, ou importe un dossier entier depuis ton ordinateur ou ton iPhone.</p>
+          </div>
+        </header>
+
+        <label class="field folder-field">
+          <span>Dossier de destination <small>(optionnel)</small></span>
+          <input id="folderInput" type="text" placeholder="Ex. Daft Punk / Discovery" autocomplete="off" spellcheck="false" />
+        </label>
+
+        <div class="drop-zone" id="dropZone" tabindex="0">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5M4 16.5V20h16v-3.5"/></svg>
+          <strong>Dépose tes fichiers audio</strong>
+          <span>MP3, FLAC, M4A, AAC, WAV, OGG, Opus…</span>
+        </div>
+
+        <div class="upload-actions">
+          <button class="secondary-btn" id="pickFilesBtn" type="button">Choisir des fichiers</button>
+          <button class="secondary-btn" id="pickFolderBtn" type="button">Importer un dossier</button>
+          <button class="primary-btn" id="uploadBtn" type="button" disabled>Envoyer</button>
+        </div>
+        <input id="fileInput" type="file" accept="audio/*,.mp3,.flac,.m4a,.aac,.wav,.aiff,.aif,.ogg,.oga,.opus,.ape,.wv,.mpc,.mp4,.m4b" multiple hidden />
+        <input id="folderInputPicker" type="file" webkitdirectory multiple hidden />
+
+        <label class="check-row">
+          <input type="checkbox" id="convertToggle" checked />
+          <span class="check-copy">
+            <strong>Convertir en MP3 320 kbps</strong>
+            <small>FLAC, M4A, WAV, OGG… sont convertis avec ffmpeg en gardant les tags et la pochette. Les MP3 sont conservés tels quels.</small>
+          </span>
+        </label>
+
+        <div class="queue" id="queue" hidden>
+          <div class="queue-head">
+            <span id="queueSummary">0 fichier</span>
+            <button class="text-btn" id="clearQueueBtn" type="button">Vider</button>
+          </div>
+          <ul id="queueList"></ul>
+        </div>
+
+        <div class="progress" id="progressWrap" hidden>
+          <div class="progress-bar"><span id="progressBar"></span></div>
+          <div class="progress-text" id="progressText">Envoi…</div>
+        </div>
+      </section>
+
+      <section class="card link-card">
+        <header class="card-head">
+          <div>
+            <h2>Importer depuis un lien</h2>
+            <p>Colle un lien direct vers un fichier audio (podcast, radio, musique libre…).</p>
+          </div>
+          <span class="status-badge" id="ffmpegBadge" hidden>FFmpeg prêt</span>
+        </header>
+
+        <label class="field">
+          <span>Lien direct <small>(.mp3, .flac, .m4a, .wav, .ogg…)</small></span>
+          <input id="urlInput" type="url" inputmode="url" placeholder="https://exemple.com/piste.flac" autocomplete="off" spellcheck="false" />
+        </label>
+
+        <label class="field link-folder">
+          <span>Dossier de destination <small>(optionnel)</small></span>
+          <input id="urlFolder" type="text" placeholder="Ex. Podcasts / Épisode 12" autocomplete="off" spellcheck="false" />
+        </label>
+
+        <label class="check-row">
+          <input type="checkbox" id="urlConvert" checked />
+          <span class="check-copy">
+            <strong>Convertir en MP3 320 kbps</strong>
+            <small>Utile pour les FLAC et WAV volumineux.</small>
+          </span>
+        </label>
+
+        <div class="link-actions">
+          <button class="primary-btn" id="importUrlBtn" type="button">Importer le lien</button>
+        </div>
+
+        <p class="hint">
+          Liens <strong>Spotify, YouTube, SoundCloud et TikTok non pris en charge</strong> :
+          Spotify est protégé par DRM et ces plateformes interdisent le téléchargement. Utilise
+          un fichier ou un lien direct vers un audio dont tu as les droits.
+        </p>
+      </section>
+
+      <section class="card">
+        <header class="card-head tracks-head">
+          <div>
+            <h2>Ma musique</h2>
+            <p id="trackCount">—</p>
+          </div>
+          <div class="search-box">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle fill="none" stroke="currentColor" stroke-width="1.8" cx="11" cy="11" r="6.5"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="m16 16 4.5 4.5"/></svg>
+            <input id="filterInput" type="search" placeholder="Filtrer…" autocomplete="off" />
+          </div>
+        </header>
+
+        <div class="track-list" id="trackList"></div>
+        <button class="secondary-btn more-btn" id="moreBtn" type="button" hidden>Afficher plus</button>
+      </section>
+
+      <p class="footnote">
+        Les fichiers sont enregistrés dans le dossier musique du serveur. Les pochettes doivent être
+        intégrées aux tags des fichiers. La suppression efface définitivement le fichier du disque.
+      </p>
+    </section>
+  </main>
+
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+  <script src="/assets/admin.js" defer></script>
+</body>
+</html>

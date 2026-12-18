@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="sonora_bg">#07060D</color>
+    <color name="sonora_accent">#A78BFA</color>
+    <color name="colorPrimary">#221A4D</color>
+    <color name="colorPrimaryDark">#07060D</color>
+    <color name="colorAccent">#A78BFA</color>
+</resources>

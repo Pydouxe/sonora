@@ -1,0 +1,2177 @@
+#!/usr/bin/env python3
+"""
+Sonora — Centre de contrôle.
+
+Petite application GTK4 pour lancer, arrêter et surveiller le serveur Sonora
+depuis le bureau : accès local, tunnel Cloudflare, bibliothèque, sauvegardes,
+mots de passe et journaux.
+
+Lancement :  ./sonora-control
+Autotest :   ./sonora-control --self-test
+Menu :       ./sonora-control --install-desktop
+"""
+
+from __future__ import annotations
+
+import http.cookiejar
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Pango", "1.0")
+
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
+
+APP_ID = "fr.sonora.Control"
+APP_NAME = "Sonora"
+
+PROJECT = Path(__file__).resolve().parent
+CONFIG_DIR = Path.home() / ".config" / "sonora"
+SETTINGS_PATH = CONFIG_DIR / "control.json"
+LOG_PATH = CONFIG_DIR / "control.log"
+BIN = PROJECT / "target" / "release" / "sonora"
+CLOUDFLARED_LOCAL = PROJECT / "bin" / "cloudflared"
+USERDATA = CONFIG_DIR / "userdata.json"
+
+URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+DEFAULT_SETTINGS = {
+    "port": 8080,
+    "music": "",
+    "tunnel": True,
+    "openOnStart": True,
+    "stopOnQuit": False,
+    "discord": True,
+    "discordClientId": "",
+}
+
+
+# ---------------------------------------------------------------------------
+# Utilitaires
+# ---------------------------------------------------------------------------
+
+
+def read_secret(name: str) -> str:
+    try:
+        return (CONFIG_DIR / name).read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def human_duration(seconds: float) -> str:
+    seconds = int(seconds or 0)
+    hours, rest = divmod(seconds, 3600)
+    minutes, _ = divmod(rest, 60)
+    if hours:
+        return f"{hours} h {minutes:02d}"
+    return f"{minutes} min"
+
+
+def human_time(timestamp: str) -> str:
+    if not timestamp:
+        return "—"
+    text = str(timestamp).strip()
+    try:
+        value = float(text)
+        if value > 10_000_000_000:
+            value /= 1000
+        parsed = datetime.fromtimestamp(value)
+        return parsed.strftime("%d/%m/%Y %H:%M")
+    except (ValueError, OSError):
+        pass
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return parsed.astimezone().strftime("%d/%m/%Y %H:%M")
+    except ValueError:
+        return text
+
+
+def tailscale_socket() -> Path:
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    return runtime / "sonora-tailscaled.sock"
+
+
+def funnel_url() -> str:
+    """Adresse HTTPS fixe configurée avec Tailscale Funnel, ou chaîne vide."""
+    binary = shutil.which("tailscale")
+    socket = tailscale_socket()
+    if not binary or not socket.exists():
+        return ""
+    try:
+        result = subprocess.run(
+            [binary, "--socket", str(socket), "funnel", "status", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=4,
+        )
+        data = json.loads(result.stdout or "{}")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ""
+    web = data.get("Web") if isinstance(data, dict) else None
+    if not isinstance(web, dict):
+        return ""
+    allowed = data.get("AllowFunnel") or {}
+    for key, value in web.items():
+        if not isinstance(key, str) or ":" not in key:
+            continue
+        if isinstance(value, dict) and value.get("Handlers") is None:
+            continue
+        if isinstance(allowed, dict) and key in allowed and not allowed[key]:
+            continue
+        host, _, port = key.rpartition(":")
+        if host and port in ("443", "8443", "10000"):
+            suffix = "" if port == "443" else f":{port}"
+            return f"https://{host}{suffix}"
+    return ""
+
+
+def load_settings() -> dict:
+    data = dict(DEFAULT_SETTINGS)
+    try:
+        raw = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return data
+    if isinstance(raw, dict):
+        for key in data:
+            if key in raw:
+                data[key] = raw[key]
+    data["port"] = max(1, min(65535, int(data.get("port") or 8080)))
+    data["music"] = str(data.get("music") or "")
+    for key in ("tunnel", "openOnStart", "stopOnQuit", "discord"):
+        data[key] = bool(data.get(key))
+    data["discordClientId"] = str(data.get("discordClientId") or "").strip()
+    return data
+
+
+def save_settings(settings: dict) -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = SETTINGS_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(settings, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.replace(SETTINGS_PATH)
+
+
+def port_open(port: int, host: str = "127.0.0.1", timeout: float = 0.25) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def read_cmdline(pid: int) -> str:
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return ""
+    return raw.replace(b"\x00", b" ").decode("utf-8", "replace")
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def find_pid_on_port(port: int) -> tuple[int | None, str]:
+    """Retourne le PID qui écoute sur le port (si c'est bien Sonora)."""
+    try:
+        result = subprocess.run(
+            ["ss", "-ltnp"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None, ""
+    for line in result.stdout.splitlines():
+        if not re.search(rf":{port}\b", line):
+            continue
+        match = re.search(r"pid=(\d+)", line)
+        if not match:
+            continue
+        pid = int(match.group(1))
+        cmd = read_cmdline(pid)
+        if "sonora" in cmd and "sonora-control" not in cmd:
+            return pid, cmd
+    return None, ""
+
+
+def find_cloudflared_pids(port: int) -> list[int]:
+    pids: list[int] = []
+    needle = f"127.0.0.1:{port}"
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        cmd = read_cmdline(pid)
+        if "cloudflared" in cmd and needle in cmd:
+            pids.append(pid)
+    return pids
+
+
+def cloudflared_path() -> Path | None:
+    if CLOUDFLARED_LOCAL.exists() and os.access(CLOUDFLARED_LOCAL, os.X_OK):
+        return CLOUDFLARED_LOCAL
+    found = shutil.which("cloudflared")
+    return Path(found) if found else None
+
+
+def open_uri(uri: str) -> None:
+    try:
+        Gtk.show_uri(None, uri, Gdk.CURRENT_TIME)
+    except Exception:
+        subprocess.Popen(["xdg-open", uri])
+
+
+def copy_to_clipboard(text: str) -> None:
+    display = Gdk.Display.get_default()
+    if display is not None:
+        display.get_clipboard().set(text)
+
+
+# ---------------------------------------------------------------------------
+# Discord Rich Presence (IPC local)
+# ---------------------------------------------------------------------------
+
+
+class DiscordPresence:
+    """Petit client du protocole IPC de Discord (aucune dépendance externe).
+
+    Discord doit être lancé sur la même machine : on se connecte à sa socket
+    locale et on lui envoie l'activité « écoute Sonora ».
+    """
+
+    def __init__(self) -> None:
+        self.sock: socket.socket | None = None
+        self.client_id = ""
+        self.last_payload: str | None = None
+
+    # -- connexion ---------------------------------------------------------
+
+    @staticmethod
+    def socket_paths() -> list[Path]:
+        runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+        candidates: list[Path] = []
+        for index in range(10):
+            name = f"discord-ipc-{index}"
+            candidates.append(runtime / name)
+            candidates.append(runtime / "app" / "com.discordapp.Discord" / name)
+            candidates.append(runtime / "snap.discord" / name)
+            candidates.append(runtime / "app" / "com.discordapp.DiscordCanary" / name)
+            candidates.append(Path("/tmp") / name)
+        # Discord installé via Flatpak : la socket vit dans le dossier
+        # xdg-run privé de l'application (ex. .flatpak/com.discordapp.Discord),
+        # pas dans le dossier « app » du runtime.
+        flatpak = runtime / ".flatpak"
+        if flatpak.is_dir():
+            try:
+                for app_dir in sorted(flatpak.iterdir()):
+                    xdg_run = app_dir / "xdg-run"
+                    if not xdg_run.is_dir():
+                        continue
+                    for index in range(10):
+                        candidates.append(xdg_run / f"discord-ipc-{index}")
+            except OSError:
+                pass
+        return candidates
+
+    def _connect(self, client_id: str) -> bool:
+        if self.sock is not None and self.client_id == client_id:
+            return True
+        self.close()
+        for path in self.socket_paths():
+            if not path.exists():
+                continue
+            try:
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.settimeout(2.0)
+                sock.connect(str(path))
+            except OSError:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                continue
+            self.sock = sock
+            self.client_id = client_id
+            if not self._handshake(client_id):
+                self.close()
+                return False
+            return True
+        return False
+
+    def _handshake(self, client_id: str) -> bool:
+        try:
+            self._send(0, {"v": 1, "client_id": client_id})
+            op, payload = self._recv()
+        except (OSError, ValueError):
+            return False
+        if op is None:
+            return False
+        if payload.get("evt") == "ERROR":
+            return False
+        return True
+
+    def close(self) -> None:
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+        self.sock = None
+        self.client_id = ""
+        self.last_payload = None
+
+    # -- trames ------------------------------------------------------------
+
+    def _send(self, op: int, payload: dict) -> None:
+        if self.sock is None:
+            raise OSError("Discord IPC non connecté")
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.sock.sendall(struct.pack("<ii", op, len(data)) + data)
+
+    def _recv(self) -> tuple[int | None, dict]:
+        if self.sock is None:
+            return None, {}
+        header = self._recv_exact(8)
+        if header is None:
+            return None, {}
+        op, length = struct.unpack("<ii", header)
+        if length < 0 or length > 4 * 1024 * 1024:
+            return None, {}
+        body = self._recv_exact(length)
+        if body is None:
+            return None, {}
+        try:
+            return op, json.loads(body.decode("utf-8"))
+        except ValueError:
+            return None, {}
+
+    def _recv_exact(self, count: int) -> bytes | None:
+        if self.sock is None:
+            return None
+        chunks = bytearray()
+        while len(chunks) < count:
+            try:
+                chunk = self.sock.recv(count - len(chunks))
+            except (OSError, socket.timeout):
+                return None
+            if not chunk:
+                return None
+            chunks.extend(chunk)
+        return bytes(chunks)
+
+    # -- activité ----------------------------------------------------------
+
+    def _set_activity(self, activity: dict | None) -> bool:
+        if self.sock is None:
+            return False
+        payload = {
+            "cmd": "SET_ACTIVITY",
+            "args": {"pid": os.getpid(), "activity": activity},
+            "nonce": str(uuid.uuid4()),
+        }
+        try:
+            self._send(1, payload)
+            self._recv()  # réponse (ignorée, mais consommée)
+        except OSError:
+            self.close()
+            return False
+        return True
+
+    def update(self, client_id: str, track: dict, cover_url: str = "") -> bool:
+        signature = json.dumps(
+            [
+                client_id,
+                track.get("trackId"),
+                track.get("playing"),
+                track.get("title"),
+                track.get("artist"),
+                cover_url,
+            ],
+            ensure_ascii=False,
+        )
+        if signature == self.last_payload and self.sock is not None:
+            return True
+        if not self._connect(client_id):
+            return False
+        activity = self._activity_from_track(track, cover_url)
+        if activity is None:
+            return self.clear(client_id)
+        if self._set_activity(activity):
+            self.last_payload = signature
+            return True
+        return False
+
+    def clear(self, client_id: str) -> bool:
+        if self.sock is None:
+            return False
+        if self.last_payload is None and self.client_id == client_id:
+            return True
+        ok = self._set_activity(None)
+        self.last_payload = None
+        return ok
+
+    @staticmethod
+    def _activity_from_track(track: dict, cover_url: str = "") -> dict | None:
+        if not track or not track.get("playing"):
+            return None
+        title = str(track.get("title") or "").strip()
+        artist = str(track.get("artist") or "").strip()
+        album = str(track.get("album") or "").strip()
+        if not title:
+            return None
+        details = f"{artist} — {title}" if artist else title
+        state = album or "Sonora"
+        activity: dict = {
+            "details": details[:128],
+            "state": state[:128],
+            "instance": False,
+        }
+        try:
+            position = max(0.0, float(track.get("position") or 0.0))
+        except (TypeError, ValueError):
+            position = 0.0
+        now = time.time()
+        # Ne pas envoyer `end` : Discord afficherait le temps restant avec un
+        # sablier. Avec `start` seul, il affiche le temps écoulé qui défile.
+        activity["timestamps"] = {"start": int(now - position)}
+        if cover_url:
+            activity["assets"] = {
+                "large_image": cover_url,
+                "large_text": (album or title)[:128],
+            }
+        return activity
+
+
+# ---------------------------------------------------------------------------
+# Client HTTP local
+# ---------------------------------------------------------------------------
+
+
+class SonoraApi:
+    def __init__(self, port: int):
+        self.port = port
+        self.jar = http.cookiejar.CookieJar()
+        self.opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(self.jar)
+        )
+        self.logged = False
+
+    @property
+    def base(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def _request(self, path: str, payload: dict | None = None, method: str | None = None):
+        data = None
+        headers = {}
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        request = urllib.request.Request(
+            self.base + path, data=data, headers=headers, method=method
+        )
+        with self.opener.open(request, timeout=5) as response:
+            body = response.read()
+        return json.loads(body or b"{}")
+
+    def login(self) -> bool:
+        password = read_secret("password")
+        if not password:
+            self.logged = False
+            return False
+        try:
+            self._request("/api/login", {"password": password}, "POST")
+            self.logged = True
+            return True
+        except (OSError, urllib.error.URLError, ValueError):
+            self.logged = False
+            return False
+
+    def _authed(self, path: str, payload: dict | None = None, method: str | None = None):
+        if not self.logged and not self.login():
+            return None
+        try:
+            return self._request(path, payload, method)
+        except urllib.error.HTTPError as error:
+            if error.code != 401:
+                return None
+            self.logged = False
+            if not self.login():
+                return None
+            try:
+                return self._request(path, payload, method)
+            except (OSError, urllib.error.URLError, ValueError):
+                return None
+        except (OSError, urllib.error.URLError, ValueError):
+            return None
+
+    def library(self):
+        return self._authed("/api/library")
+
+    def rescan(self):
+        return self._authed("/api/rescan", {}, "POST")
+
+    def presence(self):
+        return self._authed("/api/presence")
+
+
+# ---------------------------------------------------------------------------
+# Gestion des processus
+# ---------------------------------------------------------------------------
+
+
+class ServerManager:
+    def __init__(self, notify):
+        self.notify = notify
+        self.server_proc: subprocess.Popen | None = None
+        self.tunnel_proc: subprocess.Popen | None = None
+        self.external_pid: int | None = None
+        self.external_tunnel_pids: list[int] = []
+        self.log_pos = 0
+        self.public_url = ""
+        self.last_error = ""
+        self.started_at = 0.0
+        self.tunnel_requested = False
+
+    # -- journal -----------------------------------------------------------
+
+    def _log_header(self, text: str) -> None:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+        with open(LOG_PATH, "ab") as handle:
+            handle.write(f"\n===== {text} · {stamp} =====\n".encode("utf-8"))
+        try:
+            os.chmod(LOG_PATH, 0o600)
+        except OSError:
+            pass
+
+    def read_new_log(self) -> str:
+        if not LOG_PATH.exists():
+            return ""
+        try:
+            size = LOG_PATH.stat().st_size
+            if size < self.log_pos:
+                self.log_pos = 0
+            with open(LOG_PATH, "rb") as handle:
+                handle.seek(self.log_pos)
+                data = handle.read()
+                self.log_pos = handle.tell()
+        except OSError:
+            return ""
+        if not data:
+            return ""
+        text = ANSI_RE.sub("", data.decode("utf-8", "replace"))
+        matches = URL_RE.findall(text)
+        if matches:
+            self.public_url = matches[-1]
+        return text
+
+    def reset_log_position(self) -> None:
+        try:
+            self.log_pos = LOG_PATH.stat().st_size
+        except OSError:
+            self.log_pos = 0
+
+    # -- démarrage / arrêt -------------------------------------------------
+
+    def start(self, settings: dict) -> tuple[bool, str]:
+        port = int(settings["port"])
+        if port_open(port):
+            return False, f"Le port {port} est déjà utilisé. Arrête le serveur existant d'abord."
+
+        if not BIN.exists() or not os.access(BIN, os.X_OK):
+            return False, (
+                "Le binaire du serveur est absent. Utilise le menu « Recompiler le serveur » "
+                "ou lance cargo build --release."
+            )
+
+        self.external_pid = None
+        self.external_tunnel_pids = []
+        self.public_url = ""
+        self.last_error = ""
+        self.started_at = time.monotonic()
+        self.tunnel_requested = bool(settings["tunnel"])
+
+        try:
+            if LOG_PATH.exists() and LOG_PATH.stat().st_size > 5_000_000:
+                LOG_PATH.replace(LOG_PATH.with_suffix(".old.log"))
+        except OSError:
+            pass
+
+        self._log_header("Démarrage du serveur")
+        command = [str(BIN), "--port", str(port)]
+        if settings.get("music"):
+            command += ["--music", str(settings["music"])]
+        try:
+            with open(LOG_PATH, "ab") as handle:
+                self.server_proc = subprocess.Popen(
+                    command,
+                    cwd=PROJECT,
+                    stdin=subprocess.DEVNULL,
+                    stdout=handle,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+        except OSError as error:
+            self.server_proc = None
+            return False, f"Impossible de lancer le serveur : {error}"
+
+        if settings["tunnel"]:
+            ok, message = self.start_tunnel(port)
+            if not ok:
+                self.notify(message, error=True)
+
+        return True, "Démarrage du serveur…"
+
+    def start_tunnel(self, port: int) -> tuple[bool, str]:
+        cloudflared = cloudflared_path()
+        if cloudflared is None:
+            self.last_error = (
+                "cloudflared est introuvable. Lance une fois ./run.sh --tunnel "
+                "pour le télécharger."
+            )
+            return False, self.last_error
+        if self.tunnel_proc is not None and self.tunnel_proc.poll() is None:
+            return True, "Le tunnel tourne déjà."
+        self._log_header("Ouverture du tunnel Cloudflare")
+        try:
+            with open(LOG_PATH, "ab") as handle:
+                self.tunnel_proc = subprocess.Popen(
+                    [
+                        str(cloudflared),
+                        "tunnel",
+                        "--no-autoupdate",
+                        "--url",
+                        f"http://127.0.0.1:{port}",
+                    ],
+                    cwd=PROJECT,
+                    stdin=subprocess.DEVNULL,
+                    stdout=handle,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+        except OSError as error:
+            self.tunnel_proc = None
+            self.last_error = f"Tunnel impossible à lancer : {error}"
+            return False, self.last_error
+        self.tunnel_requested = True
+        return True, "Ouverture du tunnel Cloudflare…"
+
+    def stop_tunnel(self) -> None:
+        self._signal_process(self.tunnel_proc, signal.SIGTERM)
+        for pid in self.external_tunnel_pids:
+            if pid_alive(pid):
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError):
+                    pass
+        self.tunnel_proc = None
+        self.external_tunnel_pids = []
+        self.public_url = ""
+
+    @staticmethod
+    def _signal_process(proc: subprocess.Popen | None, sig: int) -> None:
+        if proc is None:
+            return
+        if proc.poll() is not None:
+            return
+        try:
+            os.killpg(os.getpgid(proc.pid), sig)
+        except (ProcessLookupError, PermissionError):
+            try:
+                proc.send_signal(sig)
+            except (ProcessLookupError, OSError):
+                pass
+
+    def stop(self, include_external: bool = True, wait: bool = True) -> None:
+        procs = [self.server_proc, self.tunnel_proc]
+        for proc in procs:
+            self._signal_process(proc, signal.SIGTERM)
+
+        external: list[int] = []
+        if include_external:
+            if self.external_pid and pid_alive(self.external_pid):
+                external.append(self.external_pid)
+            external.extend(pid for pid in self.external_tunnel_pids if pid_alive(pid))
+        for pid in external:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+        if wait:
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                alive = [p for p in procs if p and p.poll() is None]
+                alive += [pid for pid in external if pid_alive(pid)]
+                if not alive:
+                    break
+                time.sleep(0.1)
+            for proc in procs:
+                if proc and proc.poll() is None:
+                    self._signal_process(proc, signal.SIGKILL)
+            for pid in external:
+                if pid_alive(pid):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+
+        self.server_proc = None
+        self.tunnel_proc = None
+        self.external_pid = None
+        self.external_tunnel_pids = []
+        self.public_url = ""
+        self.started_at = 0.0
+
+    def terminate_now(self) -> None:
+        """Arrêt non bloquant, utilisé à la fermeture de la fenêtre."""
+        for proc in (self.server_proc, self.tunnel_proc):
+            self._signal_process(proc, signal.SIGTERM)
+        if self.external_pid and pid_alive(self.external_pid):
+            try:
+                os.kill(self.external_pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+        for pid in self.external_tunnel_pids:
+            if pid_alive(pid):
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError):
+                    pass
+
+    def recover_public_url(self, port: int) -> str:
+        if not find_cloudflared_pids(port):
+            return ""
+        try:
+            with open(LOG_PATH, "rb") as handle:
+                handle.seek(max(0, LOG_PATH.stat().st_size - 200_000))
+                text = ANSI_RE.sub("", handle.read().decode("utf-8", "replace"))
+        except OSError:
+            return ""
+        matches = URL_RE.findall(text)
+        if matches:
+            self.public_url = matches[-1]
+        return self.public_url
+
+    def detect_external(self, port: int) -> bool:
+        pid, _ = find_pid_on_port(port)
+        if pid is None:
+            return False
+        self.external_pid = pid
+        if not self.external_tunnel_pids:
+            self.external_tunnel_pids = find_cloudflared_pids(port)
+        return True
+
+    def running_owned(self) -> bool:
+        return self.server_proc is not None and self.server_proc.poll() is None
+
+
+# ---------------------------------------------------------------------------
+# Fenêtre principale
+# ---------------------------------------------------------------------------
+
+
+class ControlWindow(Gtk.ApplicationWindow):
+    def __init__(self, app: Gtk.Application):
+        super().__init__(application=app, title="Sonora — Centre de contrôle")
+        self.set_default_size(960, 760)
+        self.set_size_request(760, 560)
+
+        self.settings = load_settings()
+        self.manager = ServerManager(self.notify)
+        self.api_port = int(self.settings["port"])
+        self.api = SonoraApi(self.api_port)
+        self.discord_api = SonoraApi(self.api_port)
+        self.discord = DiscordPresence()
+        self.discord_busy = False
+        self.last_discord_at = 0.0
+        self.discord_notice = ""
+        self.stats_busy = False
+        self.last_stats_at = 0.0
+        self.started_ui_opened = False
+        self.expect_open = False
+        self.last_state = ""
+        self.last_log_check = 0.0
+        self.last_library = None
+        self.ffmpeg_status = "—"
+        self.last_public_url = ""
+        self._folder_dialog = None
+        self._save_dialog = None
+
+        self._install_css()
+        self._build_header()
+        self._build_body()
+        self._load_settings_into_ui()
+        self._refresh_labels()
+        self._detect_ffmpeg()
+        self._update_buttons(running=port_open(self.settings["port"]), external=False)
+        GLib.timeout_add(1000, self.tick)
+        GLib.timeout_add(300, self.initial_detect)
+
+    # -- construction ------------------------------------------------------
+
+    def _install_css(self) -> None:
+        css = b"""
+        window, .background {
+            background-color: #0b0912;
+            color: #f3f0ff;
+        }
+        headerbar, headerbar:backdrop {
+            background-color: #0f0c18;
+            background-image: none;
+            border-bottom: 1px solid #241e33;
+            min-height: 46px;
+            color: #f3f0ff;
+        }
+        headerbar label {
+            color: #f3f0ff;
+        }
+        headerbar .title {
+            font-weight: 700;
+            color: #ffffff;
+        }
+        headerbar .subtitle {
+            color: #9a92ad;
+        }
+        headerbar button {
+            color: #f3f0ff;
+        }
+        button:disabled {
+            opacity: 0.45;
+        }
+        button.start:disabled {
+            background-image: none;
+            background-color: #2a2338;
+            color: #aba3bd;
+        }
+        .page {
+            padding: 18px 20px 26px 20px;
+        }
+        .card {
+            background-color: #15111f;
+            border: 1px solid #2a2338;
+            border-radius: 16px;
+            padding: 16px;
+        }
+        .card-title {
+            font-size: 13px;
+            font-weight: 700;
+            color: #9a92ad;
+            letter-spacing: 0.06em;
+        }
+        .title-1 {
+            font-size: 26px;
+            font-weight: 800;
+            color: #ffffff;
+        }
+        .subtitle {
+            color: #9a92ad;
+            font-size: 13px;
+        }
+        .muted {
+            color: #9a92ad;
+            font-size: 12px;
+        }
+        .mono {
+            font-family: monospace;
+        }
+        .status-dot {
+            min-width: 14px;
+            min-height: 14px;
+            border-radius: 99px;
+            background-color: #5b5468;
+        }
+        .status-dot.on {
+            background-color: #3ddc84;
+        }
+        .status-dot.warn {
+            background-color: #ffb020;
+        }
+        .status-dot.off {
+            background-color: #5b5468;
+        }
+        .status-dot.error {
+            background-color: #ff5f6d;
+        }
+        .stat-value {
+            font-size: 22px;
+            font-weight: 800;
+            color: #ffffff;
+        }
+        .stat-label {
+            font-size: 11px;
+            color: #9a92ad;
+            letter-spacing: 0.04em;
+        }
+        button.start {
+            background-image: linear-gradient(120deg, #8b6bff, #ff5f8f);
+            color: #ffffff;
+            font-weight: 700;
+            border: none;
+            border-radius: 10px;
+            padding: 8px 16px;
+        }
+        button.start:hover {
+            background-image: linear-gradient(120deg, #9c7fff, #ff739d);
+        }
+        button.stop {
+            background-color: #2a1620;
+            color: #ff9aa8;
+            border: 1px solid #4a2333;
+            border-radius: 10px;
+            padding: 8px 16px;
+        }
+        button.stop:hover {
+            background-color: #3a1a28;
+        }
+        button.action {
+            background-color: #1b1627;
+            border: 1px solid #2c243c;
+            border-radius: 12px;
+            padding: 11px 12px;
+        }
+        button.action:hover {
+            background-color: #241c33;
+            border-color: #453865;
+        }
+        button.action label {
+            font-weight: 600;
+        }
+        .link-row {
+            padding: 6px 0;
+        }
+        .log-view {
+            background-color: #08060d;
+            color: #cfc6e6;
+            font-family: monospace;
+            font-size: 12px;
+        }
+        .log-view text {
+            background-color: #08060d;
+        }
+        .footer {
+            color: #9a92ad;
+            font-size: 12px;
+        }
+        entry, spinbutton {
+            border-radius: 9px;
+        }
+        .settings-label {
+            color: #b9b0cb;
+            font-size: 13px;
+        }
+        """
+        provider = Gtk.CssProvider()
+        provider.load_from_data(css)
+        display = Gdk.Display.get_default()
+        if display is not None:
+            Gtk.StyleContext.add_provider_for_display(
+                display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+
+    def _build_header(self) -> None:
+        header = Gtk.HeaderBar()
+        title = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        name = Gtk.Label(label=APP_NAME)
+        name.add_css_class("title")
+        name.set_xalign(0)
+        subtitle = Gtk.Label(label="Centre de contrôle")
+        subtitle.add_css_class("subtitle")
+        subtitle.set_xalign(0)
+        title.append(name)
+        title.append(subtitle)
+        header.set_title_widget(title)
+
+        reload_button = Gtk.Button()
+        reload_button.set_icon_name("view-refresh-symbolic")
+        reload_button.set_tooltip_text("Recharger les informations")
+        reload_button.connect("clicked", lambda *_: self.refresh_all())
+        header.pack_start(reload_button)
+
+        menu_button = Gtk.MenuButton()
+        menu_button.set_icon_name("open-menu-symbolic")
+        menu_button.set_tooltip_text("Menu")
+        menu = Gio.Menu()
+        menu.append("Ouvrir l'interface", "win.open-ui")
+        menu.append("Ouvrir l'administration", "win.open-admin")
+        menu.append("Relancer le tunnel", "win.restart-tunnel")
+        menu.append("Recompiler le serveur", "win.rebuild")
+        menu.append("Tout arrêter", "win.stop-all")
+        menu.append("À propos", "win.about")
+        menu.append("Quitter", "app.quit")
+        menu_button.set_menu_model(menu)
+        header.pack_end(menu_button)
+
+        for name, callback in (
+            ("open-ui", lambda *_: self.open_ui()),
+            ("open-admin", lambda *_: self.open_admin()),
+            ("restart-tunnel", lambda *_: self.restart_tunnel()),
+            ("rebuild", lambda *_: self.rebuild()),
+            ("stop-all", lambda *_: self.stop_all(confirm=True)),
+            ("about", lambda *_: self.show_about()),
+        ):
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", callback)
+            self.add_action(action)
+
+        self.set_titlebar(header)
+
+    def _build_body(self) -> None:
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        page.add_css_class("page")
+
+        page.append(self._build_status_card())
+        page.append(self._build_urls_card())
+        page.append(self._build_actions_card())
+        page.append(self._build_stats_card())
+        page.append(self._build_settings_card())
+        page.append(self._build_log_card())
+
+        self.footer_label = Gtk.Label(label="Prêt.")
+        self.footer_label.set_xalign(0)
+        self.footer_label.add_css_class("footer")
+        page.append(self.footer_label)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_child(page)
+        self.set_child(scroll)
+
+    def _card(self, title: str | None = None) -> Gtk.Box:
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        card.add_css_class("card")
+        if title:
+            label = Gtk.Label(label=title.upper())
+            label.set_xalign(0)
+            label.add_css_class("card-title")
+            card.append(label)
+        return card
+
+    def _build_status_card(self) -> Gtk.Box:
+        card = self._card()
+
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        self.status_dot = Gtk.Box()
+        self.status_dot.add_css_class("status-dot")
+        self.status_dot.add_css_class("off")
+        self.status_dot.set_valign(Gtk.Align.CENTER)
+        top.append(self.status_dot)
+
+        texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        texts.set_hexpand(True)
+        self.status_title = Gtk.Label(label="Arrêté")
+        self.status_title.set_xalign(0)
+        self.status_title.add_css_class("title-1")
+        self.status_sub = Gtk.Label(label="Le serveur n'est pas lancé.")
+        self.status_sub.set_xalign(0)
+        self.status_sub.add_css_class("subtitle")
+        self.status_sub.set_wrap(True)
+        texts.append(self.status_title)
+        texts.append(self.status_sub)
+        top.append(texts)
+
+        buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        buttons.set_valign(Gtk.Align.CENTER)
+        self.start_button = self._text_button("Démarrer", "media-playback-start-symbolic", "start")
+        self.start_button.connect("clicked", lambda *_: self.start_server())
+        self.stop_button = self._text_button("Arrêter", "media-playback-stop-symbolic", "stop")
+        self.stop_button.connect("clicked", lambda *_: self.stop_all(confirm=True))
+        self.restart_button = self._text_button("Redémarrer", "view-refresh-symbolic", "action")
+        self.restart_button.connect("clicked", lambda *_: self.restart_server())
+        buttons.append(self.start_button)
+        buttons.append(self.stop_button)
+        buttons.append(self.restart_button)
+        top.append(buttons)
+
+        card.append(top)
+        self.status_hint = Gtk.Label(label="")
+        self.status_hint.set_xalign(0)
+        self.status_hint.add_css_class("muted")
+        self.status_hint.set_wrap(True)
+        card.append(self.status_hint)
+        return card
+
+    def _build_urls_card(self) -> Gtk.Box:
+        card = self._card("Adresses")
+
+        self.local_link = Gtk.LinkButton(uri="", label="—")
+        self.local_link.set_halign(Gtk.Align.START)
+        self.public_link = Gtk.LinkButton(uri="", label="— (tunnel inactif)")
+        self.public_link.set_halign(Gtk.Align.START)
+
+        local_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        local_row.add_css_class("link-row")
+        local_label = Gtk.Label(label="Réseau local")
+        local_label.set_size_request(130, -1)
+        local_label.set_xalign(0)
+        local_label.add_css_class("settings-label")
+        local_row.append(local_label)
+        local_row.append(self.local_link)
+        copy_local = Gtk.Button()
+        copy_local.set_icon_name("edit-copy-symbolic")
+        copy_local.set_tooltip_text("Copier l'adresse locale")
+        copy_local.connect("clicked", lambda *_: self.copy_text(self.local_link.get_uri(), "Adresse locale copiée"))
+        local_row.append(copy_local)
+
+        public_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        public_row.add_css_class("link-row")
+        public_label = Gtk.Label(label="Accès distant")
+        public_label.set_size_request(130, -1)
+        public_label.set_xalign(0)
+        public_label.add_css_class("settings-label")
+        public_row.append(public_label)
+        public_row.append(self.public_link)
+        copy_public = Gtk.Button()
+        copy_public.set_icon_name("edit-copy-symbolic")
+        copy_public.set_tooltip_text("Copier l'adresse publique")
+        copy_public.connect("clicked", lambda *_: self.copy_text(self.public_link.get_uri(), "Adresse publique copiée"))
+        public_row.append(copy_public)
+        self.tunnel_button = Gtk.Button(label="Relancer")
+        self.tunnel_button.set_tooltip_text("Relancer le tunnel Cloudflare sans toucher au serveur")
+        self.tunnel_button.connect("clicked", lambda *_: self.restart_tunnel())
+        public_row.append(self.tunnel_button)
+
+        funnel_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        funnel_row.add_css_class("link-row")
+        funnel_label = Gtk.Label(label="Adresse fixe")
+        funnel_label.set_size_request(130, -1)
+        funnel_label.set_xalign(0)
+        funnel_label.add_css_class("settings-label")
+        self.funnel_link = Gtk.LinkButton(uri="", label="— (non configurée)")
+        self.funnel_link.set_halign(Gtk.Align.START)
+        funnel_row.append(funnel_label)
+        funnel_row.append(self.funnel_link)
+        copy_funnel = Gtk.Button()
+        copy_funnel.set_icon_name("edit-copy-symbolic")
+        copy_funnel.set_tooltip_text("Copier l'adresse fixe")
+        copy_funnel.connect(
+            "clicked",
+            lambda *_: self.copy_text(self.funnel_link.get_uri(), "Adresse fixe copiée"),
+        )
+        funnel_row.append(copy_funnel)
+        self.funnel_button = Gtk.Button(label="Configurer…")
+        self.funnel_button.set_tooltip_text(
+            "Créer une adresse HTTPS qui ne change jamais (Tailscale Funnel, gratuit)"
+        )
+        self.funnel_button.connect("clicked", lambda *_: self.setup_funnel())
+        funnel_row.append(self.funnel_button)
+
+        card.append(local_row)
+        card.append(public_row)
+        card.append(funnel_row)
+        return card
+
+    def _build_actions_card(self) -> Gtk.Box:
+        card = self._card("Actions rapides")
+        grid = Gtk.Grid()
+        grid.set_column_spacing(10)
+        grid.set_row_spacing(10)
+        grid.set_column_homogeneous(True)
+
+        actions = [
+            ("Ouvrir l'interface", "web-browser-symbolic", self.open_ui),
+            ("Administration", "preferences-system-symbolic", self.open_admin),
+            ("Analyser la bibliothèque", "view-refresh-symbolic", self.rescan),
+            ("Dossier musique", "folder-music-symbolic", self.open_music),
+            ("Données du serveur", "folder-symbolic", self.open_config),
+            ("Sauvegarder favoris/playlists", "document-save-symbolic", self.backup_userdata),
+            ("Copier mot de passe écoute", "edit-copy-symbolic", self.copy_listen_password),
+            ("Copier mot de passe admin", "dialog-password-symbolic", self.copy_admin_password),
+        ]
+        for index, (label, icon, callback) in enumerate(actions):
+            button = self._text_button(label, icon, "action")
+            button.set_hexpand(True)
+            button.set_halign(Gtk.Align.FILL)
+            button.connect("clicked", lambda _b, cb=callback: cb())
+            grid.attach(button, index % 2, index // 2, 1, 1)
+        card.append(grid)
+        return card
+
+    def _build_stats_card(self) -> Gtk.Box:
+        card = self._card("Bibliothèque")
+
+        grid = Gtk.Grid()
+        grid.set_column_spacing(22)
+        grid.set_row_spacing(12)
+        grid.set_column_homogeneous(True)
+
+        self.stat_tracks = self._stat_block(grid, 0, "TITRES")
+        self.stat_albums = self._stat_block(grid, 1, "ALBUMS")
+        self.stat_artists = self._stat_block(grid, 2, "ARTISTES")
+        self.stat_duration = self._stat_block(grid, 3, "DURÉE")
+        card.append(grid)
+
+        self.library_detail = Gtk.Label(label="Dossier : —\nDernière analyse : —")
+        self.library_detail.set_xalign(0)
+        self.library_detail.add_css_class("muted")
+        self.library_detail.set_wrap(True)
+        self.library_detail.set_selectable(True)
+        card.append(self.library_detail)
+
+        self.ffmpeg_label = Gtk.Label(label="FFmpeg : —")
+        self.ffmpeg_label.set_xalign(0)
+        self.ffmpeg_label.add_css_class("muted")
+        self.ffmpeg_label.set_wrap(True)
+        card.append(self.ffmpeg_label)
+        return card
+
+    def _stat_block(self, grid: Gtk.Grid, column: int, title: str) -> Gtk.Label:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        value = Gtk.Label(label="—")
+        value.set_xalign(0)
+        value.add_css_class("stat-value")
+        caption = Gtk.Label(label=title)
+        caption.set_xalign(0)
+        caption.add_css_class("stat-label")
+        box.append(value)
+        box.append(caption)
+        grid.attach(box, column, 0, 1, 1)
+        return value
+
+    def _build_settings_card(self) -> Gtk.Box:
+        card = self._card("Réglages du lancement")
+        grid = Gtk.Grid()
+        grid.set_column_spacing(12)
+        grid.set_row_spacing(12)
+
+        port_label = Gtk.Label(label="Port")
+        port_label.set_xalign(0)
+        port_label.add_css_class("settings-label")
+        self.port_spin = Gtk.SpinButton.new_with_range(1024, 65535, 1)
+        self.port_spin.set_value(self.settings["port"])
+        self.port_spin.set_hexpand(True)
+        scroll_lock = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL)
+        scroll_lock.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        scroll_lock.connect("scroll", lambda *_: True)
+        self.port_spin.add_controller(scroll_lock)
+        grid.attach(port_label, 0, 0, 1, 1)
+        grid.attach(self.port_spin, 1, 0, 2, 1)
+
+        music_label = Gtk.Label(label="Dossier musique")
+        music_label.set_xalign(0)
+        music_label.add_css_class("settings-label")
+        self.music_entry = Gtk.Entry()
+        self.music_entry.set_hexpand(True)
+        self.music_entry.set_placeholder_text("Défaut : ~/Musique")
+        browse = Gtk.Button(label="Choisir…")
+        browse.connect("clicked", lambda *_: self.choose_music_folder())
+        grid.attach(music_label, 0, 1, 1, 1)
+        grid.attach(self.music_entry, 1, 1, 1, 1)
+        grid.attach(browse, 2, 1, 1, 1)
+
+        self.tunnel_switch = Gtk.Switch()
+        self.tunnel_switch.set_halign(Gtk.Align.START)
+        self.tunnel_label = Gtk.Label(label="Accès distant (Cloudflare Tunnel)")
+        self.tunnel_label.set_xalign(0)
+        self.tunnel_label.add_css_class("settings-label")
+        tunnel_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        tunnel_box.append(self.tunnel_switch)
+        tunnel_box.append(self.tunnel_label)
+        grid.attach(tunnel_box, 0, 2, 3, 1)
+
+        self.open_switch = Gtk.Switch()
+        self.open_switch.set_halign(Gtk.Align.START)
+        open_label = Gtk.Label(label="Ouvrir l'interface quand le serveur démarre")
+        open_label.set_xalign(0)
+        open_label.add_css_class("settings-label")
+        open_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        open_box.append(self.open_switch)
+        open_box.append(open_label)
+        grid.attach(open_box, 0, 3, 3, 1)
+
+        self.stop_switch = Gtk.Switch()
+        self.stop_switch.set_halign(Gtk.Align.START)
+        stop_label = Gtk.Label(label="Arrêter le serveur en quittant cette fenêtre")
+        stop_label.set_xalign(0)
+        stop_label.add_css_class("settings-label")
+        stop_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        stop_box.append(self.stop_switch)
+        stop_box.append(stop_label)
+        grid.attach(stop_box, 0, 4, 3, 1)
+
+        self.discord_switch = Gtk.Switch()
+        self.discord_switch.set_halign(Gtk.Align.START)
+        discord_label = Gtk.Label(label="Afficher l'écoute dans Discord (Rich Presence)")
+        discord_label.set_xalign(0)
+        discord_label.add_css_class("settings-label")
+        discord_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        discord_box.append(self.discord_switch)
+        discord_box.append(discord_label)
+        grid.attach(discord_box, 0, 5, 3, 1)
+
+        discord_id_label = Gtk.Label(label="ID d'application Discord")
+        discord_id_label.set_xalign(0)
+        discord_id_label.add_css_class("settings-label")
+        self.discord_id_entry = Gtk.Entry()
+        self.discord_id_entry.set_hexpand(True)
+        self.discord_id_entry.set_placeholder_text(
+            "Colle l'ID de ton application (discord.com/developers/applications)"
+        )
+        discord_open = Gtk.Button(label="Créer…")
+        discord_open.set_tooltip_text("Ouvrir le portail des applications Discord")
+        discord_open.connect(
+            "clicked",
+            lambda *_: open_uri("https://discord.com/developers/applications"),
+        )
+        grid.attach(discord_id_label, 0, 6, 1, 1)
+        grid.attach(self.discord_id_entry, 1, 6, 1, 1)
+        grid.attach(discord_open, 2, 6, 1, 1)
+
+        card.append(grid)
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        row.set_halign(Gtk.Align.END)
+        self.save_settings_button = Gtk.Button(label="Enregistrer les réglages")
+        self.save_settings_button.connect("clicked", lambda *_: self.save_settings_from_ui())
+        row.append(self.save_settings_button)
+        card.append(row)
+
+        self._settings_note = Gtk.Label(
+            label=(
+                "Les réglages sont appliqués au prochain démarrage. "
+                "Les mots de passe et la conversion FFmpeg restent gérés dans ~/.config/sonora. "
+                "Discord : crée une application nommée Sonora, copie son Application ID "
+                "puis colle-le ci-dessus (Discord doit rester lancé)."
+            )
+        )
+        self._settings_note.set_xalign(0)
+        self._settings_note.add_css_class("muted")
+        self._settings_note.set_wrap(True)
+        card.append(self._settings_note)
+        return card
+
+    def _build_log_card(self) -> Gtk.Box:
+        card = self._card()
+
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        title = Gtk.Label(label="JOURNAUX DU SERVEUR")
+        title.set_xalign(0)
+        title.add_css_class("card-title")
+        title.set_hexpand(True)
+        header.append(title)
+
+        self.autoscroll = Gtk.CheckButton(label="Défilement auto")
+        self.autoscroll.set_active(True)
+        header.append(self.autoscroll)
+
+        clear = Gtk.Button(label="Effacer")
+        clear.connect("clicked", lambda *_: self.clear_log())
+        header.append(clear)
+        toggle = Gtk.ToggleButton(label="Afficher")
+        header.append(toggle)
+        card.append(header)
+
+        self.log_view = Gtk.TextView()
+        self.log_view.set_editable(False)
+        self.log_view.set_cursor_visible(False)
+        self.log_view.set_monospace(True)
+        self.log_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.log_view.add_css_class("log-view")
+        self.log_buffer = self.log_view.get_buffer()
+
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        scroller.set_min_content_height(220)
+        scroller.set_child(self.log_view)
+        scroller.set_visible(False)
+        self.log_scroller = scroller
+        card.append(scroller)
+
+        def on_toggle(button: Gtk.ToggleButton) -> None:
+            visible = button.get_active()
+            scroller.set_visible(visible)
+            button.set_label("Masquer" if visible else "Afficher")
+            if visible:
+                self.scroll_log_to_end()
+
+        toggle.connect("toggled", on_toggle)
+        return card
+
+    def _text_button(self, text: str, icon: str, css: str | None = None) -> Gtk.Button:
+        button = Gtk.Button()
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        box.append(Gtk.Image.new_from_icon_name(icon))
+        label = Gtk.Label(label=text)
+        label.set_ellipsize(Pango.EllipsizeMode.END)
+        box.append(label)
+        button.set_child(box)
+        if css:
+            button.add_css_class(css)
+        return button
+
+    # -- réglages ----------------------------------------------------------
+
+    def _load_settings_into_ui(self) -> None:
+        self.port_spin.set_value(self.settings["port"])
+        self.music_entry.set_text(self.settings["music"])
+        self.tunnel_switch.set_active(self.settings["tunnel"])
+        self.open_switch.set_active(self.settings["openOnStart"])
+        self.stop_switch.set_active(self.settings["stopOnQuit"])
+        self.discord_switch.set_active(self.settings.get("discord", True))
+        self.discord_id_entry.set_text(self.settings.get("discordClientId", ""))
+
+    def _settings_from_ui(self) -> dict:
+        return {
+            "port": int(self.port_spin.get_value()),
+            "music": self.music_entry.get_text().strip(),
+            "tunnel": self.tunnel_switch.get_active(),
+            "openOnStart": self.open_switch.get_active(),
+            "stopOnQuit": self.stop_switch.get_active(),
+            "discord": self.discord_switch.get_active(),
+            "discordClientId": self.discord_id_entry.get_text().strip(),
+        }
+
+    def save_settings_from_ui(self) -> None:
+        new_settings = self._settings_from_ui()
+        old_port = int(self.settings["port"])
+        if new_settings["port"] != old_port and port_open(old_port):
+            self.port_spin.set_value(old_port)
+            self.notify(
+                "Arrête le serveur avant de changer de port (ou utilise Redémarrer).",
+                error=True,
+            )
+            return
+        changed = new_settings != self.settings
+        old_discord = (
+            self.settings.get("discord"),
+            self.settings.get("discordClientId"),
+        )
+        self.settings = new_settings
+        save_settings(self.settings)
+        if new_settings["port"] != old_port:
+            self.api_port = new_settings["port"]
+            self.api = SonoraApi(self.api_port)
+            self.discord_api = SonoraApi(self.api_port)
+            self.last_library = None
+            self._reset_stats()
+        if old_discord != (new_settings.get("discord"), new_settings.get("discordClientId")):
+            self.discord.close()
+            self.discord_notice = ""
+            self.last_discord_at = 0.0
+        if changed:
+            self.notify("Réglages enregistrés. Redémarre le serveur pour les appliquer.")
+        else:
+            self.notify("Réglages déjà à jour.")
+
+    def choose_music_folder(self) -> None:
+        dialog = Gtk.FileDialog()
+        dialog.set_title("Choisir le dossier musique")
+        try:
+            dialog.set_initial_folder(Gio.File.new_for_path(str(Path.home())))
+        except Exception:
+            pass
+        self._folder_dialog = dialog
+        dialog.select_folder(self, None, self._on_folder_selected)
+
+    def _on_folder_selected(self, dialog, result) -> None:
+        try:
+            file = dialog.select_folder_finish(result)
+        except GLib.Error:
+            return
+        if file is not None:
+            self.music_entry.set_text(file.get_path() or "")
+
+    # -- statut ------------------------------------------------------------
+
+    def _set_dot(self, state: str) -> None:
+        for name in ("on", "warn", "off", "error"):
+            self.status_dot.remove_css_class(name)
+        self.status_dot.add_css_class(state)
+
+    def _update_buttons(self, running: bool, external: bool = False) -> None:
+        self.start_button.set_sensitive(not running)
+        self.stop_button.set_sensitive(running)
+        self.restart_button.set_sensitive(running)
+        if hasattr(self, "tunnel_button"):
+            self.tunnel_button.set_sensitive(running and self.settings["tunnel"])
+
+    def _refresh_labels(self) -> None:
+        port = self.settings["port"]
+        self.local_link.set_uri(f"http://127.0.0.1:{port}")
+        self.local_link.set_label(f"http://127.0.0.1:{port}")
+        if self.manager.public_url:
+            self.public_link.set_uri(self.manager.public_url)
+            self.public_link.set_label(self.manager.public_url)
+        else:
+            self.public_link.set_uri("")
+            self.public_link.set_label("— (tunnel inactif)")
+
+        fixed = funnel_url()
+        if fixed:
+            self.funnel_link.set_uri(fixed)
+            self.funnel_link.set_label(fixed)
+        else:
+            self.funnel_link.set_uri("")
+            self.funnel_link.set_label("— (non configurée)")
+
+    def setup_funnel(self) -> None:
+        script = PROJECT / "funnel.sh"
+        script.chmod(0o755)
+        port = int(self.settings["port"])
+        inner = (
+            f"cd {shlex.quote(str(PROJECT))} && ./funnel.sh {port}; "
+            "echo; read -r -p 'Appuie sur Entrée pour fermer…' _"
+        )
+        terminals = [
+            ("konsole", ["konsole", "-e", "bash", "-lc", inner]),
+            ("gnome-terminal", ["gnome-terminal", "--", "bash", "-lc", inner]),
+            ("x-terminal-emulator", ["x-terminal-emulator", "-e", "bash", "-lc", inner]),
+        ]
+        for _name, command in terminals:
+            if shutil.which(command[0]):
+                try:
+                    subprocess.Popen(command, start_new_session=True)
+                    self.notify(
+                        "Suis les instructions du terminal : connexion Tailscale puis adresse fixe."
+                    )
+                    return
+                except OSError:
+                    continue
+        self.notify(
+            "Ouvre un terminal et lance : cd ~/Projets/sonora && ./funnel.sh "
+            f"{port}",
+            error=True,
+        )
+
+    def _detect_ffmpeg(self) -> None:
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg:
+            self.ffmpeg_status = f"FFmpeg : disponible ({ffmpeg}) — MP3 320 kbps"
+        else:
+            self.ffmpeg_status = "FFmpeg : introuvable — conversion MP3 désactivée"
+        if hasattr(self, "ffmpeg_label"):
+            self.ffmpeg_label.set_text(self.ffmpeg_status)
+
+    def _discord_hint(self, message: str) -> None:
+        if self.discord_notice == message:
+            return
+        self.discord_notice = message
+        self.notify(message)
+
+    def _public_cover_url(self, track: dict) -> str:
+        cover = str(track.get("cover") or "").strip()
+        if not cover:
+            return ""
+        base = (
+            funnel_url()
+            or self.manager.public_url
+            or self.last_public_url
+            or ""
+        ).strip()
+        if not base:
+            return ""
+        return f"{base.rstrip('/')}/public/cover/{urllib.parse.quote(cover, safe='')}"
+
+    def _fetch_discord(self) -> None:
+        try:
+            if not self.settings.get("discord"):
+                self.discord.close()
+                return
+            client_id = str(self.settings.get("discordClientId") or "").strip()
+            if not client_id:
+                self.discord.close()
+                self._discord_hint(
+                    "Discord : colle l'ID de ton application dans les réglages pour afficher l'écoute."
+                )
+                return
+            if not client_id.isdigit():
+                self.discord.close()
+                self._discord_hint("Discord : l'ID d'application doit être un nombre.")
+                return
+            data = self.discord_api.presence()
+            if not data:
+                return
+            track = data.get("track")
+            if not track or not track.get("playing"):
+                self.discord.clear(client_id)
+                return
+            cover_url = self._public_cover_url(track)
+            before = self.discord.last_payload
+            if not self.discord.update(client_id, track, cover_url):
+                self._discord_hint(
+                    "Discord : impossible de publier l'activité (Discord est-il lancé ?)."
+                )
+            else:
+                self.discord_notice = ""
+                if self.discord.last_payload != before:
+                    print(
+                        f"[discord] {track.get('artist')} — {track.get('title')}"
+                        f" · cover={cover_url or 'aucune'}",
+                        flush=True,
+                    )
+        finally:
+            self.discord_busy = False
+
+    def _reset_stats(self) -> None:
+        for label in (self.stat_tracks, self.stat_albums, self.stat_artists, self.stat_duration):
+            label.set_text("—")
+        self.library_detail.set_text("Dossier : —\nDernière analyse : —")
+
+    def notify(self, message: str, error: bool = False) -> None:
+        def update():
+            self.footer_label.set_text(message)
+            self.append_log(("[info] " if not error else "[erreur] ") + message + "\n")
+            return False
+
+        GLib.idle_add(update)
+
+    # -- journal -----------------------------------------------------------
+
+    def append_log(self, text: str) -> None:
+        if not text:
+            return
+        end = self.log_buffer.get_end_iter()
+        self.log_buffer.insert(end, text)
+        length = self.log_buffer.get_char_count()
+        if length > 300_000:
+            start = self.log_buffer.get_start_iter()
+            cut = self.log_buffer.get_iter_at_offset(length - 200_000)
+            self.log_buffer.delete(start, cut)
+        if self.autoscroll.get_active() and self.log_scroller.get_visible():
+            self.scroll_log_to_end()
+
+    def scroll_log_to_end(self) -> None:
+        end = self.log_buffer.get_end_iter()
+        mark = self.log_buffer.create_mark(None, end, False)
+        self.log_view.scroll_mark_onscreen(mark)
+        self.log_buffer.delete_mark(mark)
+
+    def clear_log(self) -> None:
+        self.log_buffer.set_text("")
+
+    def tick(self) -> bool:
+        port = int(self.settings["port"])
+        running = port_open(port)
+        owned = self.manager.running_owned()
+        external = False
+
+        if running and not owned:
+            external = self.manager.detect_external(port)
+
+        # Journal
+        text = self.manager.read_new_log()
+        if text:
+            self.append_log(text)
+
+        if (
+            self.manager.tunnel_proc is not None
+            and self.manager.tunnel_proc.poll() is not None
+        ):
+            self.manager.public_url = ""
+        if self.manager.public_url != self.last_public_url:
+            self.last_public_url = self.manager.public_url
+            self._refresh_labels()
+
+        # Statut
+        if running:
+            if external:
+                title = "Actif (externe)"
+                sub = "Le serveur a été lancé hors de cette application."
+                hint = "Tu peux l'arrêter puis le relancer ici pour gérer le tunnel automatiquement."
+                dot = "warn"
+            elif self.manager.tunnel_requested and self.manager.public_url:
+                title = "En ligne avec tunnel"
+                sub = "Le serveur et l'accès distant sont actifs."
+                hint = "L'adresse publique change à chaque redémarrage du tunnel."
+                dot = "on"
+            elif self.manager.tunnel_requested:
+                tunnel_dead = (
+                    self.manager.tunnel_proc is not None
+                    and self.manager.tunnel_proc.poll() is not None
+                )
+                if tunnel_dead:
+                    title = "En cours (tunnel indisponible)"
+                    sub = "Le serveur local fonctionne, mais le tunnel s'est arrêté."
+                    hint = "Clique sur « Relancer » à côté de l'accès distant."
+                    dot = "warn"
+                else:
+                    title = "Démarrage du tunnel…"
+                    sub = "Le serveur répond, le tunnel Cloudflare se prépare."
+                    hint = ""
+                    dot = "warn"
+            else:
+                title = "En cours"
+                sub = "Le serveur est actif sur le réseau local."
+                hint = ""
+                dot = "on"
+            self._update_buttons(running=True, external=external)
+        else:
+            starting = owned and (time.monotonic() - self.manager.started_at) < 30
+            if starting:
+                title = "Démarrage…"
+                sub = "Le serveur se lance."
+                hint = ""
+                dot = "warn"
+            elif self.manager.last_error and not owned:
+                title = "Erreur"
+                sub = self.manager.last_error
+                hint = ""
+                dot = "error"
+            else:
+                title = "Arrêté"
+                sub = "Le serveur n'est pas lancé."
+                hint = ""
+                dot = "off"
+            self._update_buttons(running=False, external=False)
+
+        title_changed = title != self.last_state
+        if title_changed or self.status_title.get_text() != title:
+            self.status_title.set_text(title)
+            self.status_sub.set_text(sub)
+            self.status_hint.set_text(hint)
+            self._set_dot(dot)
+            self.last_state = title
+
+        # Ouvre l'interface au premier démarrage réussi par cette application.
+        if running and not self.started_ui_opened:
+            self.started_ui_opened = True
+            if self.expect_open and self.settings["openOnStart"]:
+                self.open_ui()
+            self.expect_open = False
+
+        if not running:
+            self.started_ui_opened = False
+
+        # Statistiques toutes les 4 secondes.
+        if running and time.monotonic() - self.last_stats_at > 4 and not self.stats_busy:
+            self.last_stats_at = time.monotonic()
+            self.stats_busy = True
+            threading.Thread(target=self._fetch_stats, daemon=True).start()
+
+        # Adresse fixe : détecte l'arrivée de Tailscale Funnel.
+        if time.monotonic() - getattr(self, "last_funnel_check", 0.0) > 10:
+            self.last_funnel_check = time.monotonic()
+            fixed = funnel_url()
+            if fixed != getattr(self, "last_funnel_url", ""):
+                self.last_funnel_url = fixed
+                self._refresh_labels()
+
+        # Discord Rich Presence toutes les 10 secondes.
+        if running and time.monotonic() - self.last_discord_at > 10 and not self.discord_busy:
+            self.last_discord_at = time.monotonic()
+            self.discord_busy = True
+            threading.Thread(target=self._fetch_discord, daemon=True).start()
+        elif not running and self.discord.sock is not None:
+            self.discord.close()
+
+        return True
+
+    def initial_detect(self) -> bool:
+        port = int(self.settings["port"])
+        if port_open(port):
+            self.manager.detect_external(port)
+            self.manager.recover_public_url(port)
+            self._refresh_labels()
+            self.notify("Un serveur Sonora est déjà actif. Tu peux l'arrêter pour le gérer ici.")
+        else:
+            self.append_log(
+                "Astuce : clique sur Démarrer. Les journaux du serveur et l'adresse du tunnel "
+                "apparaîtront ici.\n"
+            )
+        self.refresh_all()
+        return False
+
+    # -- actions -----------------------------------------------------------
+
+    def start_server(self, restart: bool = False) -> None:
+        self.save_settings_from_ui()
+        if port_open(self.settings["port"]):
+            pid, _ = find_pid_on_port(self.settings["port"])
+            if pid:
+                self.manager.external_pid = pid
+                self.manager.external_tunnel_pids = find_cloudflared_pids(self.settings["port"])
+                message = "Un serveur est déjà actif. Utilise Arrêter puis Démarrer."
+            else:
+                message = f"Le port {self.settings['port']} est occupé par un autre programme."
+            self.notify(message, error=True)
+            return
+
+        if restart:
+            self.manager.stop(wait=True)
+
+        ok, message = self.manager.start(self.settings)
+        self.started_ui_opened = False
+        self.expect_open = ok
+        self.manager.reset_log_position()
+        self._refresh_labels()
+        self.notify(message, error=not ok)
+
+    def restart_server(self) -> None:
+        self.manager.stop(wait=True)
+        self.started_ui_opened = False
+        GLib.timeout_add(400, lambda: self.start_server())
+
+    def stop_all(self, confirm: bool = True) -> None:
+        port = int(self.settings["port"])
+        running = port_open(port)
+        if not running and not self.manager.running_owned():
+            self.manager.stop(wait=False)
+            self.notify("Le serveur est déjà arrêté.")
+            return
+
+        if confirm:
+            self.confirm(
+                "Arrêter Sonora ?",
+                "Le serveur et le tunnel seront arrêtés. La musique ne sera plus accessible.",
+                "Arrêter",
+                self._do_stop,
+            )
+        else:
+            self._do_stop()
+
+    def _do_stop(self) -> None:
+        self.manager.external_pid = self.manager.external_pid or find_pid_on_port(int(self.settings["port"]))[0]
+        self.manager.external_tunnel_pids = find_cloudflared_pids(int(self.settings["port"]))
+        self.manager.stop(wait=True)
+        self.notify("Serveur arrêté.")
+
+    def confirm(self, title: str, detail: str, action_label: str, callback) -> None:
+        dialog = Gtk.AlertDialog()
+        dialog.set_message(title)
+        dialog.set_detail(detail)
+        dialog.set_buttons(["Annuler", action_label])
+        dialog.set_cancel_button(0)
+        dialog.set_default_button(0)
+        dialog.set_modal(True)
+
+        def on_choice(source, result):
+            try:
+                choice = source.choose_finish(result)
+            except GLib.Error:
+                return
+            if choice == 1:
+                callback()
+
+        dialog.choose(self, None, on_choice)
+        self._confirm_dialog = dialog
+
+    def refresh_all(self) -> None:
+        self._refresh_labels()
+        if port_open(self.settings["port"]):
+            self.last_stats_at = 0
+        self.notify("Informations rechargées.")
+
+    def _fetch_stats(self) -> None:
+        data = None
+        if port_open(self.api_port):
+            data = self.api.library()
+
+        def update():
+            self.stats_busy = False
+            if data:
+                self.last_library = data
+                self.stat_tracks.set_text(str(len(data.get("tracks", []))))
+                self.stat_albums.set_text(str(len(data.get("albums", []))))
+                self.stat_artists.set_text(str(len(data.get("artists", []))))
+                self.stat_duration.set_text(human_duration(data.get("totalDuration", 0)))
+                self.library_detail.set_text(
+                    "Dossier : {}\nDernière analyse : {} · {} erreur(s)".format(
+                        data.get("musicDir", "—"),
+                        human_time(data.get("scannedAt", "")),
+                        data.get("scanErrors", 0),
+                    )
+                )
+            else:
+                self._reset_stats()
+            return False
+
+        GLib.idle_add(update)
+
+    def rescan(self) -> None:
+        if not port_open(self.settings["port"]):
+            self.notify("Démarre le serveur avant d'analyser la bibliothèque.", error=True)
+            return
+        self.notify("Analyse de la bibliothèque en cours…")
+        threading.Thread(target=self._do_rescan, daemon=True).start()
+
+    def _do_rescan(self) -> None:
+        result = self.api.rescan()
+
+        def update():
+            if result:
+                self.notify("Bibliothèque actualisée.")
+                self.last_stats_at = 0
+            else:
+                self.notify("Analyse impossible : vérifie le mot de passe d'écoute.", error=True)
+            return False
+
+        GLib.idle_add(update)
+
+    def open_ui(self) -> None:
+        port = int(self.settings["port"])
+        if not port_open(port):
+            self.notify("Le serveur n'est pas encore accessible.", error=True)
+            return
+        # Ouvre en priorité l'adresse fixe Tailscale Funnel, puis le tunnel
+        # Cloudflare éventuel, et seulement en dernier recours l'adresse locale.
+        fixed = funnel_url()
+        if fixed:
+            open_uri(fixed.rstrip("/") + "/")
+            return
+        if self.manager.public_url:
+            open_uri(self.manager.public_url)
+            return
+        open_uri(f"http://127.0.0.1:{port}/")
+
+    def open_admin(self) -> None:
+        port = int(self.settings["port"])
+        if not port_open(port):
+            self.notify("Le serveur n'est pas encore accessible.", error=True)
+            return
+        open_uri(f"http://127.0.0.1:{port}/admin")
+
+    def open_music(self) -> None:
+        folder = self.settings.get("music") or str(Path.home() / "Musique")
+        if not Path(folder).exists():
+            self.notify(f"Dossier introuvable : {folder}", error=True)
+            return
+        open_uri(Path(folder).as_uri())
+
+    def open_config(self) -> None:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        open_uri(CONFIG_DIR.as_uri())
+
+    def copy_text(self, text: str, message: str) -> None:
+        if not text:
+            self.notify("Rien à copier.", error=True)
+            return
+        copy_to_clipboard(text)
+        self.notify(message)
+
+    def copy_listen_password(self) -> None:
+        password = read_secret("password")
+        self.copy_text(password, "Mot de passe d'écoute copié.")
+
+    def copy_admin_password(self) -> None:
+        password = read_secret("admin-password")
+        self.copy_text(password, "Mot de passe d'administration copié.")
+
+    def backup_userdata(self) -> None:
+        if not USERDATA.exists():
+            self.notify("Aucune donnée à sauvegarder pour le moment.", error=True)
+            return
+        dialog = Gtk.FileDialog()
+        dialog.set_title("Sauvegarder les favoris et playlists")
+        dialog.set_initial_name(
+            f"sonora-donnees-{datetime.now().strftime('%Y-%m-%d')}.json"
+        )
+        try:
+            dialog.set_initial_folder(Gio.File.new_for_path(str(Path.home())))
+        except Exception:
+            pass
+        self._save_dialog = dialog
+        dialog.save(self, None, self._on_backup_chosen)
+
+    def _on_backup_chosen(self, dialog, result) -> None:
+        try:
+            file = dialog.save_finish(result)
+        except GLib.Error:
+            return
+        if file is None:
+            return
+        destination = Path(file.get_path())
+        try:
+            shutil.copy2(USERDATA, destination)
+            self.notify(f"Sauvegarde créée : {destination.name}")
+        except OSError as error:
+            self.notify(f"Sauvegarde impossible : {error}", error=True)
+
+    def restart_tunnel(self) -> None:
+        port = int(self.settings["port"])
+        if not port_open(port):
+            self.notify("Démarre le serveur avant de lancer le tunnel.", error=True)
+            return
+        self.manager.stop_tunnel()
+        ok, message = self.manager.start_tunnel(port)
+        self._refresh_labels()
+        self.notify(message, error=not ok)
+
+    def rebuild(self) -> None:
+        if not (PROJECT / "Cargo.toml").exists():
+            self.notify("Cargo.toml introuvable.", error=True)
+            return
+        running = port_open(int(self.settings["port"]))
+        if running:
+            self.notify("Arrête le serveur avant de recompiler.", error=True)
+            return
+        self.notify("Compilation du serveur (cargo build --release)…")
+        self.append_log("$ cargo build --release\n")
+
+        def worker():
+            try:
+                process = subprocess.Popen(
+                    ["cargo", "build", "--release"],
+                    cwd=PROJECT,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                )
+                assert process.stdout is not None
+                for line in process.stdout:
+                    GLib.idle_add(self.append_log, line)
+                code = process.wait()
+            except OSError as error:
+                GLib.idle_add(self.notify, f"Compilation impossible : {error}", True)
+                return
+            if code == 0:
+                GLib.idle_add(self.notify, "Compilation terminée. Tu peux démarrer le serveur.")
+            else:
+                GLib.idle_add(self.notify, f"Compilation échouée (code {code}).", True)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def show_about(self) -> None:
+        dialog = Gtk.AlertDialog()
+        dialog.set_message("Sonora — Centre de contrôle")
+        dialog.set_detail(
+            "Gère le serveur de musique Sonora : démarrage, tunnel Cloudflare, "
+            "bibliothèque, sauvegardes et journaux.\n\n"
+            f"Projet : {PROJECT}\n"
+            "Interface : GTK4 · Rust pour le serveur\n"
+            "Licence : usage personnel"
+        )
+        dialog.set_buttons(["Fermer"])
+        dialog.set_cancel_button(0)
+        dialog.set_default_button(0)
+        dialog.set_modal(True)
+        dialog.choose(self, None, lambda *_: None)
+        self._about_dialog = dialog
+
+    # -- fermeture ---------------------------------------------------------
+
+    def on_close_request(self, *_args) -> bool:
+        if self.settings.get("stopOnQuit"):
+            self.manager.terminate_now()
+        elif self.manager.running_owned() or self.manager.external_pid:
+            self.append_log(
+                "\n[info] La fenêtre se ferme, le serveur continue de tourner en arrière-plan.\n"
+            )
+            self.manager.server_proc = None
+            self.manager.tunnel_proc = None
+            self.manager.external_pid = None
+            self.manager.external_tunnel_pids = []
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Application
+# ---------------------------------------------------------------------------
+
+
+class ControlApplication(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        self.window: ControlWindow | None = None
+
+    def do_activate(self):
+        if self.window is None:
+            self.window = ControlWindow(self)
+        self.window.present()
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        quit_action = Gio.SimpleAction.new("quit", None)
+        quit_action.connect("activate", lambda *_: self.quit())
+        self.add_action(quit_action)
+        self.set_accels_for_action("app.quit", ["<Primary>q"])
+
+
+def install_desktop() -> int:
+    applications = Path.home() / ".local" / "share" / "applications"
+    icons = Path.home() / ".local" / "share" / "icons" / "hicolor" / "256x256" / "apps"
+    applications.mkdir(parents=True, exist_ok=True)
+    icons.mkdir(parents=True, exist_ok=True)
+
+    icon_source = PROJECT / "web" / "apple-touch-icon.png"
+    icon_target = icons / "sonora-control.png"
+    if icon_source.exists():
+        shutil.copy2(icon_source, icon_target)
+
+    desktop = applications / "sonora-control.desktop"
+    desktop.write_text(
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Sonora\n"
+        "GenericName=Centre de contrôle\n"
+        "Comment=Lancer et gérer le serveur de musique Sonora\n"
+        f"Exec={PROJECT / 'sonora-control'}\n"
+        f"Icon={icon_target if icon_target.exists() else icon_source}\n"
+        "Terminal=false\n"
+        "Categories=AudioVideo;Audio;Player;\n"
+        "StartupNotify=true\n",
+        encoding="utf-8",
+    )
+    desktop.chmod(0o755)
+    subprocess.run(["update-desktop-database", str(applications)], check=False)
+    print(f"Entrée de menu installée : {desktop}")
+    return 0
+
+
+def self_test() -> int:
+    settings = load_settings()
+    port = int(settings["port"])
+    print(f"Projet            : {PROJECT}")
+    print(f"Binaire serveur   : {BIN} ({'ok' if BIN.exists() else 'absent'})")
+    print(f"cloudflared       : {cloudflared_path() or 'introuvable'}")
+    print(f"Configuration     : {SETTINGS_PATH}")
+    print(f"Port configuré    : {port} ({'ouvert' if port_open(port) else 'fermé'})")
+    print(f"Mot de passe      : {'présent' if read_secret('password') else 'absent'}")
+    print(f"Admin             : {'présent' if read_secret('admin-password') else 'absent'}")
+    print(f"Données partagées : {'présentes' if USERDATA.exists() else 'absentes'}")
+    pid, cmd = find_pid_on_port(port)
+    print(f"Processus Sonora  : {pid or 'aucun'} {cmd[:80]}")
+    if port_open(port):
+        api = SonoraApi(port)
+        library = api.library()
+        if library:
+            print(
+                "Bibliothèque      : {} titres, {} albums, {} artistes".format(
+                    len(library.get("tracks", [])),
+                    len(library.get("albums", [])),
+                    len(library.get("artists", [])),
+                )
+            )
+        else:
+            print("Bibliothèque      : connexion impossible (mot de passe ?)")
+    return 0
+
+
+def main() -> int:
+    if "--self-test" in sys.argv:
+        return self_test()
+    if "--install-desktop" in sys.argv:
+        return install_desktop()
+    app = ControlApplication()
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

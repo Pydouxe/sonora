@@ -1,0 +1,23 @@
+{
+  "name": "sonora-mobile",
+  "version": "1.0.0",
+  "description": "Application mobile Sonora (iOS et Android) : lecteur natif connecté au serveur Sonora.",
+  "private": true,
+  "scripts": {
+    "sync": "sh -c 'set -a; [ -f .env.local ] && . ./.env.local; set +a; cap sync'",
+    "android": "sh -c 'set -a; [ -f .env.local ] && . ./.env.local; set +a; cap sync android && cap open android'",
+    "ios": "sh -c 'set -a; [ -f .env.local ] && . ./.env.local; set +a; cap sync ios && cap open ios'",
+    "build:android": "./build-android.sh",
+    "add:android": "cap add android",
+    "add:ios": "cap add ios"
+  },
+  "dependencies": {
+    "@capacitor/android": "8.7.1",
+    "@capacitor/core": "8.7.1",
+    "@capacitor/ios": "8.7.1"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "8.7.1",
+    "typescript": "^7.1.2"
+  }
+}

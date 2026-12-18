@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#221a4d"/>
+      <stop offset="0.55" stop-color="#0d0a1c"/>
+      <stop offset="1" stop-color="#1a0b25"/>
+    </linearGradient>
+    <linearGradient id="orb" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#8b6bff"/>
+      <stop offset="0.5" stop-color="#c255f5"/>
+      <stop offset="1" stop-color="#ff5f8f"/>
+    </linearGradient>
+    <filter id="glow" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="18" result="b"/>
+      <feMerge>
+        <feMergeNode in="b"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+  <rect width="512" height="512" rx="116" fill="url(#bg)"/>
+  <circle cx="256" cy="256" r="108" fill="url(#orb)" opacity="0.28" filter="url(#glow)"/>
+  <circle cx="256" cy="256" r="178" fill="none" stroke="#ffffff" stroke-opacity="0.07" stroke-width="2"/>
+  <circle cx="256" cy="256" r="138" fill="none" stroke="#ffffff" stroke-opacity="0.09" stroke-width="2"/>
+  <g fill="url(#orb)">
+    <rect x="166" y="226" width="20" height="60" rx="10"/>
+    <rect x="204" y="192" width="20" height="128" rx="10"/>
+    <rect x="242" y="160" width="20" height="192" rx="10"/>
+    <rect x="280" y="196" width="20" height="120" rx="10"/>
+    <rect x="318" y="220" width="20" height="72" rx="10"/>
+  </g>
+  <circle cx="384" cy="128" r="26" fill="url(#orb)"/>
+</svg>

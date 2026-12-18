@@ -1,0 +1,54 @@
+# --- Rust / serveur ---
+/target/
+*.log
+
+# --- Secrets et données locales (ne jamais publier) ---
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+*.pem
+*.key
+password
+admin-password
+userdata.json
+config.json
+control.json
+
+# --- Outils téléchargés ---
+/bin/cloudflared
+
+# --- JavaScript / Node ---
+node_modules/
+**/node_modules/
+**/dist/
+apps/desktop/out/
+
+# --- Android / Gradle (généré) ---
+apps/mobile/android/.gradle/
+apps/mobile/android/app/build/
+apps/mobile/android/build/
+apps/mobile/android/local.properties
+apps/mobile/android/app/src/main/assets/public/
+apps/mobile/android/app/src/main/assets/capacitor.config.json
+apps/mobile/android/app/src/main/assets/capacitor.plugins.json
+apps/mobile/android/capacitor-cordova-android-plugins/build/
+
+# --- iOS / Xcode (généré) ---
+apps/mobile/ios/App/App/public/
+apps/mobile/ios/App/App/capacitor.config.json
+apps/mobile/ios/App/App/capacitor.plugins.json
+apps/mobile/ios/App/Pods/
+apps/mobile/ios/DerivedData/
+apps/mobile/ios/*.xcworkspace/xcuserdata/
+apps/mobile/ios/*.xcodeproj/xcuserdata/
+
+# --- Divers ---
+__pycache__/
+*.pyc
+.DS_Store
+.idea/
+.vscode/
+coverage/

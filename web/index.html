@@ -1,0 +1,356 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no, maximum-scale=1" />
+  <meta name="theme-color" content="#07060d" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Sonora" />
+  <meta name="format-detection" content="telephone=no" />
+  <title>Sonora</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="stylesheet" href="/assets/styles.css?v=20261217-2" />
+</head>
+<body>
+  <div class="ambient" aria-hidden="true">
+    <span class="orb orb-a"></span>
+    <span class="orb orb-b"></span>
+    <span class="orb orb-c"></span>
+  </div>
+
+  <div class="auth-gate" id="authGate" hidden>
+    <form class="auth-card" id="authForm">
+      <img src="/icon.svg" alt="" class="auth-logo" />
+      <h1>Sonora</h1>
+      <p>Ce serveur est protégé. Entre le mot de passe affiché au démarrage du serveur.</p>
+      <input id="authPassword" type="password" autocomplete="current-password" placeholder="Mot de passe" required />
+      <button class="auth-submit" type="submit">Entrer</button>
+      <p class="auth-error" id="authError" role="alert"></p>
+    </form>
+  </div>
+
+  <div class="shell">
+    <header class="topbar">
+      <button class="brand" data-nav="home" aria-label="Accueil">
+        <img src="/icon.svg" alt="" class="brand-mark" />
+        <span class="brand-name">Sonora</span>
+      </button>
+
+      <div class="search">
+        <svg class="ico search-ico" aria-hidden="true"><use href="#icon-search"></use></svg>
+        <input id="searchInput" type="search" placeholder="Artistes, albums, titres…" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" />
+        <button class="search-clear" id="searchClear" aria-label="Effacer" hidden>
+          <svg class="ico"><use href="#icon-close"></use></svg>
+        </button>
+      </div>
+
+      <div class="topbar-actions">
+        <button class="icon-btn ghost" id="searchToggle" aria-label="Rechercher">
+          <svg class="ico"><use href="#icon-search"></use></svg>
+        </button>
+        <button class="icon-btn ghost" data-nav="settings" aria-label="Paramètres" title="Paramètres">
+          <svg class="ico"><use href="#icon-settings"></use></svg>
+        </button>
+        <a class="icon-btn ghost" href="/admin" aria-label="Administration" title="Administration">
+          <svg class="ico"><use href="#icon-sliders"></use></svg>
+        </a>
+        <button class="icon-btn ghost" id="rescanBtn" aria-label="Actualiser la bibliothèque" title="Actualiser la bibliothèque">
+          <svg class="ico"><use href="#icon-refresh"></use></svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="layout">
+      <aside class="sidebar" aria-label="Navigation">
+        <nav class="nav">
+          <button class="nav-item" data-nav="home">
+            <svg class="ico"><use href="#icon-home"></use></svg><span>Accueil</span>
+          </button>
+          <button class="nav-item" data-nav="tracks">
+            <svg class="ico"><use href="#icon-list"></use></svg><span>Titres</span>
+          </button>
+          <button class="nav-item" data-nav="albums">
+            <svg class="ico"><use href="#icon-disc"></use></svg><span>Albums</span>
+          </button>
+          <button class="nav-item" data-nav="artists">
+            <svg class="ico"><use href="#icon-mic"></use></svg><span>Artistes</span>
+          </button>
+          <button class="nav-item" data-nav="favorites">
+            <svg class="ico"><use href="#icon-heart"></use></svg><span>Favoris</span>
+          </button>
+          <button class="nav-item" data-nav="playlists">
+            <svg class="ico"><use href="#icon-playlist"></use></svg><span>Playlists</span>
+          </button>
+          <button class="nav-item" data-nav="settings">
+            <svg class="ico"><use href="#icon-settings"></use></svg><span>Paramètres</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-stats">
+          <div class="stat-label">Bibliothèque</div>
+          <div class="stat-value" id="libCount">—</div>
+          <div class="stat-sub" id="libDuration"></div>
+          <button class="refresh-link" id="sidebarRescan">
+            <svg class="ico"><use href="#icon-refresh"></use></svg>
+            Actualiser
+          </button>
+          <a class="refresh-link" href="/admin">
+            <svg class="ico"><use href="#icon-sliders"></use></svg>
+            Administration
+          </a>
+        </div>
+      </aside>
+
+      <main class="main" id="main" tabindex="-1"></main>
+    </div>
+
+    <div class="player" id="player" aria-label="Lecteur">
+      <div class="mini-progress" aria-hidden="true"><div id="miniProgress"></div></div>
+
+      <div class="player-track">
+        <button class="player-art" id="playerArt" aria-label="Ouvrir le lecteur">
+          <span id="playerArtInner" class="art art-ph"><svg class="ico"><use href="#icon-note"></use></svg></span>
+        </button>
+        <div class="player-meta" id="playerMeta">
+          <div class="player-title" id="playerTitle">Rien en lecture</div>
+          <div class="player-artist" id="playerArtist">Choisis un titre pour commencer</div>
+        </div>
+        <button class="icon-btn heart-btn" id="playerHeart" aria-label="Ajouter aux favoris">
+          <svg class="ico"><use href="#icon-heart"></use></svg>
+        </button>
+      </div>
+
+      <div class="player-center">
+        <div class="player-buttons">
+          <button class="icon-btn soft shuffle-btn" id="shuffleBtn" aria-label="Aléatoire désactivé" aria-pressed="false" title="Aléatoire désactivé">
+            <svg class="ico"><use href="#icon-shuffle"></use></svg>
+          </button>
+          <button class="icon-btn" id="prevBtn" aria-label="Précédent" title="Précédent (Ctrl+←)">
+            <svg class="ico"><use href="#icon-prev"></use></svg>
+          </button>
+          <button class="play-btn" id="playBtn" aria-label="Lecture">
+            <svg class="ico play-ico"><use href="#icon-play"></use></svg>
+            <svg class="ico pause-ico"><use href="#icon-pause"></use></svg>
+          </button>
+          <button class="icon-btn" id="nextBtn" aria-label="Suivant" title="Suivant (Ctrl+→)">
+            <svg class="ico"><use href="#icon-next"></use></svg>
+          </button>
+          <button class="icon-btn soft repeat-btn" id="repeatBtn" aria-label="Répéter" aria-pressed="false">
+            <svg class="ico"><use href="#icon-repeat"></use></svg>
+            <span class="repeat-one">1</span>
+          </button>
+        </div>
+        <div class="progress-row">
+          <span class="time" id="curTime">0:00</span>
+          <input class="seek" id="seek" type="range" min="0" max="1000" value="0" step="1" aria-label="Position" />
+          <span class="time" id="durTime">0:00</span>
+        </div>
+      </div>
+
+      <div class="player-extra">
+        <button class="icon-btn soft" id="queueBtn" aria-label="File d'attente">
+          <svg class="ico"><use href="#icon-queue"></use></svg>
+        </button>
+        <div class="volume">
+          <svg class="ico vol-ico"><use href="#icon-volume"></use></svg>
+          <input id="volume" type="range" min="0" max="100" value="100" step="1" aria-label="Volume" />
+        </div>
+      </div>
+    </div>
+
+    <nav class="tabbar" aria-label="Navigation mobile">
+      <button class="tab" data-nav="home"><svg class="ico"><use href="#icon-home"></use></svg><span>Accueil</span></button>
+      <button class="tab" data-nav="tracks"><svg class="ico"><use href="#icon-list"></use></svg><span>Titres</span></button>
+      <button class="tab" data-nav="albums"><svg class="ico"><use href="#icon-disc"></use></svg><span>Albums</span></button>
+      <button class="tab" data-nav="artists"><svg class="ico"><use href="#icon-mic"></use></svg><span>Artistes</span></button>
+      <button class="tab" data-nav="favorites"><svg class="ico"><use href="#icon-heart"></use></svg><span>Favoris</span></button>
+      <button class="tab" data-nav="playlists"><svg class="ico"><use href="#icon-playlist"></use></svg><span>Playlists</span></button>
+      <button class="tab" data-nav="settings"><svg class="ico"><use href="#icon-settings"></use></svg><span>Réglages</span></button>
+    </nav>
+  </div>
+
+  <section class="nowplaying" id="nowplaying" aria-hidden="true">
+    <div class="np-backdrop" id="npBackdrop"></div>
+    <div class="np-scrim"></div>
+
+    <div class="np-inner">
+      <header class="np-top" id="npTop">
+        <button class="icon-btn np-close" id="npClose" aria-label="Fermer le lecteur">
+          <svg class="ico"><use href="#icon-chevron-down"></use></svg>
+        </button>
+        <div class="np-heading">
+          <span class="np-eyebrow">En lecture</span>
+          <span class="np-source" id="npSource">Ma bibliothèque</span>
+        </div>
+        <button class="icon-btn np-queue" id="npQueueBtn" aria-label="File d'attente">
+          <svg class="ico"><use href="#icon-queue"></use></svg>
+        </button>
+      </header>
+
+      <div class="np-body">
+        <div class="np-left">
+          <div class="np-cover" id="npCover"></div>
+        </div>
+
+        <div class="np-right">
+          <div class="np-titles">
+            <div class="np-title-wrap">
+              <h1 class="np-title" id="npTitle">Aucun titre</h1>
+              <button class="icon-btn heart-btn np-heart" id="npHeart" aria-label="Ajouter aux favoris">
+                <svg class="ico"><use href="#icon-heart"></use></svg>
+              </button>
+            </div>
+            <div class="np-artist" id="npArtist">—</div>
+            <div class="np-album" id="npAlbum"></div>
+          </div>
+
+          <div class="np-progress">
+            <input class="seek np-seek" id="npSeek" type="range" min="0" max="1000" value="0" step="1" aria-label="Position" />
+            <div class="np-times">
+              <span class="time" id="npCur">0:00</span>
+              <span class="time" id="npDur">0:00</span>
+            </div>
+          </div>
+
+          <div class="np-controls">
+            <button class="icon-btn soft" id="npShuffle" aria-label="Aléatoire désactivé" aria-pressed="false" title="Aléatoire désactivé">
+              <svg class="ico"><use href="#icon-shuffle"></use></svg>
+            </button>
+            <button class="icon-btn big" id="npPrev" aria-label="Précédent" title="Précédent (Ctrl+←)">
+              <svg class="ico"><use href="#icon-prev"></use></svg>
+            </button>
+            <button class="play-btn big" id="npPlay" aria-label="Lecture">
+              <svg class="ico play-ico"><use href="#icon-play"></use></svg>
+              <svg class="ico pause-ico"><use href="#icon-pause"></use></svg>
+            </button>
+            <button class="icon-btn big" id="npNext" aria-label="Suivant" title="Suivant (Ctrl+→)">
+              <svg class="ico"><use href="#icon-next"></use></svg>
+            </button>
+            <button class="icon-btn soft" id="npRepeat" aria-label="Répéter" aria-pressed="false">
+              <svg class="ico"><use href="#icon-repeat"></use></svg>
+              <span class="repeat-one">1</span>
+            </button>
+          </div>
+
+          <div class="np-extra">
+            <button class="pill" id="npQueueBtn2">
+              <svg class="ico"><use href="#icon-queue"></use></svg>
+              <span>File d'attente</span>
+            </button>
+            <div class="np-volume volume">
+              <svg class="ico vol-ico"><use href="#icon-volume"></use></svg>
+              <input id="npVolume" type="range" min="0" max="100" value="100" step="1" aria-label="Volume" />
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="queue-sheet" id="queueSheet" aria-hidden="true">
+      <div class="sheet-handle"></div>
+      <header class="sheet-head">
+        <div>
+          <h2>File d'attente</h2>
+          <p id="queueCount">—</p>
+        </div>
+        <div class="sheet-actions">
+          <button class="icon-btn queue-auto-btn" id="queueAuto" aria-label="Lecture automatique" aria-pressed="true" title="Lecture automatique">
+            <svg class="ico"><use href="#icon-infinity"></use></svg>
+          </button>
+          <button class="text-btn" id="queueShuffle">Mélanger</button>
+          <button class="text-btn danger" id="queueClear">Vider</button>
+          <button class="icon-btn" id="queueClose" aria-label="Fermer">
+            <svg class="ico"><use href="#icon-close"></use></svg>
+          </button>
+        </div>
+      </header>
+      <div class="queue-list" id="queueList"></div>
+    </div>
+  </section>
+
+  <div class="modal" id="playlistModal" hidden>
+    <div class="modal-scrim" data-modal-close></div>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="playlistModalTitle">
+      <header class="modal-head">
+        <div>
+          <h2 id="playlistModalTitle">Playlists</h2>
+          <p id="playlistModalSub"></p>
+        </div>
+        <button class="icon-btn" type="button" data-modal-close aria-label="Fermer">
+          <svg class="ico"><use href="#icon-close"></use></svg>
+        </button>
+      </header>
+      <div class="modal-body" id="playlistModalBody"></div>
+    </div>
+  </div>
+
+  <div class="modal" id="playlistDialog" hidden>
+    <div class="modal-scrim" data-dialog-close></div>
+    <form class="modal-card dialog-card" id="playlistForm" role="dialog" aria-modal="true" aria-labelledby="playlistDialogTitle">
+      <header class="modal-head">
+        <h2 id="playlistDialogTitle">Nouvelle playlist</h2>
+        <button class="icon-btn" type="button" data-dialog-close aria-label="Fermer">
+          <svg class="ico"><use href="#icon-close"></use></svg>
+        </button>
+      </header>
+      <label class="dialog-field">
+        <span>Nom</span>
+        <input id="playlistName" type="text" maxlength="80" placeholder="Ex. Route de nuit" required autocomplete="off" />
+      </label>
+      <label class="dialog-field">
+        <span>Description <small>(optionnel)</small></span>
+        <textarea id="playlistDescription" maxlength="300" rows="3" placeholder="Quelques mots sur cette playlist…"></textarea>
+      </label>
+      <div class="dialog-actions">
+        <button class="btn ghost" type="button" data-dialog-close>Annuler</button>
+        <button class="btn primary" type="submit" id="playlistSaveBtn">Créer</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+  <audio id="audio" preload="metadata" playsinline></audio>
+  <audio id="audioB" preload="metadata" playsinline></audio>
+
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <symbol id="icon-note" viewBox="0 0 24 24"><path fill="currentColor" d="M9 18.5a3 3 0 1 1-2-2.83V6.2a1 1 0 0 1 .76-.97l8-1.9A1 1 0 0 1 17 4.3v10.7a3 3 0 1 1-2-2.83V7.08l-6 1.42v10z"/></symbol>
+      <symbol id="icon-play" viewBox="0 0 24 24"><path fill="currentColor" d="M8 5.14v13.72c0 .8.87 1.3 1.56.9l11.15-6.86a1.05 1.05 0 0 0 0-1.8L9.56 4.24A1.05 1.05 0 0 0 8 5.14z"/></symbol>
+      <symbol id="icon-pause" viewBox="0 0 24 24"><rect fill="currentColor" x="6" y="4" width="4.2" height="16" rx="1.4"/><rect fill="currentColor" x="13.8" y="4" width="4.2" height="16" rx="1.4"/></symbol>
+      <symbol id="icon-prev" viewBox="0 0 24 24"><path fill="currentColor" d="M7 5a1 1 0 0 1 2 0v5.1l8.6-5.3A1 1 0 0 1 19 5.7v12.6a1 1 0 0 1-1.4.9L9 13.9V19a1 1 0 1 1-2 0V5z"/></symbol>
+      <symbol id="icon-next" viewBox="0 0 24 24"><path fill="currentColor" d="M17 5a1 1 0 0 0-2 0v5.1L6.4 4.8A1 1 0 0 0 5 5.7v12.6a1 1 0 0 0 1.4.9l8.6-5.3V19a1 1 0 1 0 2 0V5z"/></symbol>
+      <symbol id="icon-shuffle" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M17 4h4v4M21 4l-6.2 6.2M3 20l6.2-6.2M17 20h4v-4M21 20l-6-6M3 4l5 5"/></symbol>
+      <symbol id="icon-repeat" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M17 2.5 20.5 6 17 9.5M3.5 11V9a3 3 0 0 1 3-3h14M7 21.5 3.5 18 7 14.5M20.5 13v2a3 3 0 0 1-3 3h-14"/></symbol>
+      <symbol id="icon-infinity" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M6.6 7.5c-2.1 0-3.6 2-3.6 4.5s1.5 4.5 3.6 4.5c3.4 0 5.6-9 10.8-9 2.1 0 3.6 2 3.6 4.5s-1.5 4.5-3.6 4.5c-5.2 0-7.4-9-10.8-9z"/></symbol>
+      <symbol id="icon-heart" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M12 20.6S3.5 15.3 3.5 9.2A4.6 4.6 0 0 1 8.1 4.5c1.7 0 3.1.9 3.9 2.2.8-1.3 2.2-2.2 3.9-2.2a4.6 4.6 0 0 1 4.6 4.7c0 6.1-8.5 11.4-8.5 11.4z"/></symbol>
+      <symbol id="icon-heart-fill" viewBox="0 0 24 24"><path fill="currentColor" d="M12 20.6S3.5 15.3 3.5 9.2A4.6 4.6 0 0 1 8.1 4.5c1.7 0 3.1.9 3.9 2.2.8-1.3 2.2-2.2 3.9-2.2a4.6 4.6 0 0 1 4.6 4.7c0 6.1-8.5 11.4-8.5 11.4z"/></symbol>
+      <symbol id="icon-search" viewBox="0 0 24 24"><circle fill="none" stroke="currentColor" stroke-width="1.9" cx="11" cy="11" r="7"/><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" d="m16.5 16.5 4 4"/></symbol>
+      <symbol id="icon-home" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M4 10.5 12 4l8 6.5V20a1 1 0 0 1-1 1h-4.5v-6h-5v6H5a1 1 0 0 1-1-1v-9.5z"/></symbol>
+      <symbol id="icon-disc" viewBox="0 0 24 24"><circle fill="none" stroke="currentColor" stroke-width="1.8" cx="12" cy="12" r="8.5"/><circle fill="none" stroke="currentColor" stroke-width="1.8" cx="12" cy="12" r="2.3"/></symbol>
+      <symbol id="icon-mic" viewBox="0 0 24 24"><rect fill="none" stroke="currentColor" stroke-width="1.8" x="9" y="3" width="6" height="11" rx="3"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3M9 21h6"/></symbol>
+      <symbol id="icon-list" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M4 6.5h11M4 12h11M4 17.5h7M18.5 6.5v10.2a2.4 2.4 0 1 1-1.6-2.26"/><circle fill="currentColor" cx="18.5" cy="6.2" r="1.2"/></symbol>
+      <symbol id="icon-queue" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M4 6h12M4 11h12M4 16h7"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M17.5 13v7M14 16.5h7"/></symbol>
+      <symbol id="icon-close" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" d="m6 6 12 12M18 6 6 18"/></symbol>
+      <symbol id="icon-chevron-down" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m5 9 7 7 7-7"/></symbol>
+      <symbol id="icon-chevron-left" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m15 5-7 7 7 7"/></symbol>
+      <symbol id="icon-playlist" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M4 6.5h9M4 12h9M4 17.5h6"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" d="M16 6.5v9.2a2.7 2.7 0 1 1-2-2.62"/><circle fill="currentColor" cx="16" cy="5.8" r="1.2"/></symbol>
+      <symbol id="icon-playlist-plus" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M4 6.5h8M4 12h8M4 17.5h5"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M17 10v8M13 14h8"/></symbol>
+      <symbol id="icon-check" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m5 12.5 4.5 4.5L19 7"/></symbol>
+      <symbol id="icon-pencil" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M4 20h4L19 9l-4-4L4 16v4zM13.5 6.5l4 4"/></symbol>
+      <symbol id="icon-settings" viewBox="0 0 24 24"><circle fill="none" stroke="currentColor" stroke-width="1.8" cx="12" cy="12" r="3.2"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M19.4 13.5a7.6 7.6 0 0 0 0-3l1.7-1.3-1.9-3.3-2 .8a7.6 7.6 0 0 0-2.6-1.5L14.2 2h-3.9l-.4 2.2A7.6 7.6 0 0 0 7.3 5.7l-2-.8-2 3.3 1.8 1.3a7.6 7.6 0 0 0 0 3L3.3 13.8l1.9 3.3 2-.8a7.6 7.6 0 0 0 2.7 1.5l.4 2.2h3.9l.4-2.2a7.6 7.6 0 0 0 2.7-1.5l2 .8 1.9-3.3-1.8-1.3z"/></symbol>
+      <symbol id="icon-refresh" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M20 11a8 8 0 1 0-2.3 6.1M20 5v6h-6"/></symbol>
+      <symbol id="icon-sliders" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle fill="none" stroke="currentColor" stroke-width="1.8" cx="15" cy="7" r="2.2"/><circle fill="none" stroke="currentColor" stroke-width="1.8" cx="8" cy="17" r="2.2"/></symbol>
+      <symbol id="icon-plus" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M12 5v14M5 12h14"/></symbol>
+      <symbol id="icon-volume" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M4 9.5h3L12 5v14l-5-4.5H4z"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M15.5 9a4.4 4.4 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11"/></symbol>
+      <symbol id="icon-trash" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M4 7h16M9 7V4.5h6V7M6.5 7l1 13h9l1-13M10 11v5M14 11v5"/></symbol>
+    </defs>
+  </svg>
+
+  <script src="/assets/app.js?v=20261218-2" defer></script>
+</body>
+</html>

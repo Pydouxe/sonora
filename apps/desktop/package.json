@@ -1,0 +1,56 @@
+{
+  "name": "sonora-desktop",
+  "version": "1.0.0",
+  "description": "Application de bureau Sonora avec lecteur en arri\u00e8re-plan et commandes m\u00e9dia natives.",
+  "main": "main.js",
+  "author": "Sonora",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder --linux AppImage",
+    "dist:all": "electron-builder"
+  },
+  "devDependencies": {
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "net.sonora.app",
+    "productName": "Sonora",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "package.json",
+      "build/icon.png"
+    ],
+    "linux": {
+      "target": [
+        "AppImage"
+      ],
+      "category": "AudioVideo",
+      "icon": "build/icon.png",
+      "synopsis": "Ta musique, en streaming depuis ta biblioth\u00e8que Sonora.",
+      "description": "Application de bureau Sonora : lecture en arri\u00e8re-plan, commandes m\u00e9dia natives et acc\u00e8s direct \u00e0 ton serveur.",
+      "syncDesktopName": true,
+      "executableName": "sonora-app"
+    },
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "icon": "build/icon.png"
+    },
+    "mac": {
+      "target": [
+        "dmg"
+      ],
+      "category": "public.app-category.music",
+      "icon": "build/icon.png"
+    }
+  },
+  "desktopName": "sonora-app.desktop"
+}
