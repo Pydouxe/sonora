@@ -1534,10 +1534,21 @@
     </div>`;
   };
 
+  const artistPortrait = (artist) => {
+    if (artist && artist.image) {
+      return `<img class="artist-avatar artist-photo" src="/api/artist-image/${encodeURIComponent(
+        artist.image
+      )}" alt="" loading="lazy" decoding="async" draggable="false" />`;
+    }
+    const initial = ((artist && artist.name) || "?").trim().charAt(0).toUpperCase();
+    return `<span class="artist-avatar" style="--h:${hue(
+      (artist && artist.name) || ""
+    )}">${esc(initial)}</span>`;
+  };
+
   const artistRow = (artist) => {
-    const initial = (artist.name || "?").trim().charAt(0).toUpperCase();
     return `<button class="artist-row" data-artist="${esc(artist.name)}">
-      <span class="artist-avatar" style="--h:${hue(artist.name)}">${esc(initial)}</span>
+      ${artistPortrait(artist)}
       <span class="artist-info">
         <span class="artist-name">${esc(artist.name)}</span>
         <span class="artist-sub">${plural(artist.albumCount, "album")} · ${plural(
@@ -2302,6 +2313,15 @@
 
     const ctxKey = registerContext(tracks.map((t) => t.id));
     const initial = name.trim().charAt(0).toUpperCase();
+    const artist = (state.lib.artists || []).find((a) => a.name === name);
+    const portrait =
+      artist && artist.image
+        ? `<div class="detail-cover artist-photo"><img src="/api/artist-image/${encodeURIComponent(
+            artist.image
+          )}" alt="" decoding="async" draggable="false" /></div>`
+        : `<div class="detail-cover artist-avatar" style="--h:${hue(
+            name
+          )};font-size:clamp(48px,9vw,92px)">${esc(initial)}</div>`;
     const albumKeys = albums.length
       ? `<div class="section">
           <div class="section-head"><h2>Albums</h2></div>
@@ -2312,9 +2332,7 @@
     return `
       ${backButton("artists")}
       <div class="detail-head">
-        <div class="detail-cover artist-avatar" style="--h:${hue(
-          name
-        )};font-size:clamp(48px,9vw,92px)">${esc(initial)}</div>
+        ${portrait}
         <div class="detail-info">
           <div class="detail-eyebrow">Artiste</div>
           <h1 class="detail-title">${esc(name)}</h1>

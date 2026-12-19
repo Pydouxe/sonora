@@ -54,6 +54,8 @@ pub struct Artist {
     pub name: String,
     pub album_count: usize,
     pub track_count: usize,
+    /// Identifiant de la photo d'artiste (voir `artist-images/`), si présente.
+    pub image: Option<String>,
 }
 
 pub struct Cover {
@@ -408,6 +410,7 @@ pub fn scan(dir: &Path) -> ScanResult {
             name,
             album_count,
             track_count,
+            image: None,
         })
         .collect();
     artists.sort_by_key(|a| a.name.to_lowercase());

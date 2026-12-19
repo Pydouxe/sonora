@@ -9,6 +9,7 @@ l'**iPhone** (et le bureau). Ta bibliothèque locale, en streaming, sans compte 
 
 - **Bibliothèque locale** : scan récursif d'un dossier (`MP3`, `FLAC`, `M4A`, `AAC`, `WAV`, `AIFF`, `OGG`, `Opus`…).
 - **Métadonnées** : titre, artiste, album, année, numéro de piste, genre et **pochettes intégrées** aux fichiers.
+- **Photos d'artistes** : récupérées depuis Deezer par `scripts/fetch-artist-images.py`, stockées dans `~/.config/sonora/artist-images/` et affichées dans la liste des artistes et leur page.
 - **Streaming efficace** : support complet des requêtes HTTP `Range` → lecture instantanée et déplacement dans le morceau, même sur iOS.
 - **Interface soignée** : accueil, titres, albums, artistes, favoris, **playlists**, recherche instantanée, file d'attente.
 - **Favoris, playlists et statistiques synchronisés** : stockés sur le serveur, identiques sur
@@ -564,6 +565,7 @@ src/library.rs    scan du dossier, tags, pochettes, albums/artistes
 src/stream.rs     diffusion audio avec requêtes Range
 src/userdata.rs   favoris, playlists et statistiques d'écoute partagés entre appareils
 web/              interface (HTML/CSS/JS vanilla, zéro build) + page /admin
+scripts/          utilitaires : pochettes, photos d'artistes (Deezer), contrôle anti-fuite
 demo/             trois morceaux libres générés pour tester
 run.sh            lanceur (--demo, --tunnel)
 sonora-control    application GTK4 de gestion du serveur

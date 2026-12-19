@@ -41,6 +41,8 @@ const SW_JS: &str = include_str!("../web/sw.js");
 pub(crate) struct AppState {
     pub(crate) library: std::sync::RwLock<Library>,
     pub(crate) covers: std::sync::RwLock<HashMap<String, Cover>>,
+    pub(crate) artist_images: std::sync::RwLock<HashMap<String, Cover>>,
+    pub(crate) artist_images_dir: PathBuf,
     pub(crate) music_dir: PathBuf,
     pub(crate) scan_lock: Mutex<()>,
     pub(crate) fingerprint: AtomicU64,
@@ -97,15 +99,103 @@ fn scan_response(state: &AppState) -> ScanResponse {
     }
 }
 
+/// Transforme un nom d'artiste en identifiant de fichier :
+/// minuscules, accents retirés, tout ce qui n'est pas alphanumérique devient « - ».
+/// Doit rester identique à `slug()` dans `scripts/fetch-artist-images.py`.
+fn artist_slug(name: &str) -> String {
+    let mut slug = String::new();
+    let mut pending_dash = false;
+    for ch in name.chars() {
+        let lower = ch.to_lowercase().next().unwrap_or(ch);
+        let plain = match lower {
+            'à' | 'â' | 'ä' | 'á' | 'ã' | 'å' => Some('a'),
+            'ç' => Some('c'),
+            'é' | 'è' | 'ê' | 'ë' => Some('e'),
+            'í' | 'ì' | 'î' | 'ï' => Some('i'),
+            'ñ' => Some('n'),
+            'ó' | 'ò' | 'ô' | 'ö' | 'õ' => Some('o'),
+            'ú' | 'ù' | 'û' | 'ü' => Some('u'),
+            'ý' | 'ÿ' => Some('y'),
+            c if c.is_ascii_alphanumeric() => Some(c),
+            _ => None,
+        };
+        match plain {
+            Some(c) => {
+                if pending_dash && !slug.is_empty() {
+                    slug.push('-');
+                }
+                pending_dash = false;
+                slug.push(c);
+            }
+            None => pending_dash = true,
+        }
+    }
+    slug
+}
+
+/// Charge les photos d'artistes depuis `~/.config/sonora/artist-images/<slug>.jpg`.
+fn load_artist_images(dir: &FsPath) -> HashMap<String, Cover> {
+    let mut images = HashMap::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return images;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let mime = match path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("jpg") | Some("jpeg") => "image/jpeg",
+            Some("png") => "image/png",
+            Some("webp") => "image/webp",
+            _ => continue,
+        };
+        if let Ok(bytes) = std::fs::read(&path) {
+            if !bytes.is_empty() {
+                images.insert(
+                    stem.to_lowercase(),
+                    Cover {
+                        mime: mime.to_string(),
+                        bytes: Arc::new(bytes),
+                    },
+                );
+            }
+        }
+    }
+    images
+}
+
+fn apply_artist_images(artists: &mut [Artist], images: &HashMap<String, Cover>) {
+    for artist in artists {
+        let slug = artist_slug(&artist.name);
+        artist.image = images.contains_key(&slug).then_some(slug);
+    }
+}
+
 pub(crate) async fn rescan(state: &Arc<AppState>) -> Result<ScanResponse, String> {
     let _guard = state.scan_lock.lock().await;
     let dir = state.music_dir.clone();
-    let result = tokio::task::spawn_blocking(move || library::scan(&dir))
-        .await
-        .map_err(|err| format!("Tâche de scan interrompue: {err}"))?;
+    let images_dir = state.artist_images_dir.clone();
+    let (result, images) = tokio::task::spawn_blocking(move || {
+        let mut result = library::scan(&dir);
+        let images = load_artist_images(&images_dir);
+        apply_artist_images(&mut result.library.artists, &images);
+        (result, images)
+    })
+    .await
+    .map_err(|err| format!("Tâche de scan interrompue: {err}"))?;
 
     *state.library.write().unwrap() = result.library;
     *state.covers.write().unwrap() = result.covers;
+    *state.artist_images.write().unwrap() = images;
 
     let fingerprint = {
         let dir = state.music_dir.clone();
@@ -304,6 +394,30 @@ async fn api_cover(
     Path(id): Path<String>,
 ) -> Response {
     cover_response(&state, &id)
+}
+
+async fn api_artist_image(
+    State(state): State<Arc<AppState>>,
+    _auth: Authed,
+    Path(id): Path<String>,
+) -> Response {
+    let image = {
+        let images = state.artist_images.read().unwrap();
+        images.get(&id).map(|c| (c.mime.clone(), c.bytes.clone()))
+    };
+    let Some((mime, bytes)) = image else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut response = Response::new(Body::from(bytes.as_ref().clone()));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&mime).unwrap_or_else(|_| HeaderValue::from_static("image/jpeg")),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=3600"),
+    );
+    response
 }
 
 /// Pochette accessible sans session : Discord doit pouvoir la télécharger
@@ -689,7 +803,14 @@ async fn main() {
 
     println!("[scan] analyse de {}…", music_dir.display());
     let started = std::time::Instant::now();
-    let scan = library::scan(&music_dir);
+    let mut scan = library::scan(&music_dir);
+    let data_path_preview = config.data_path.clone().unwrap_or_else(default_data_path);
+    let artist_images_dir = data_path_preview
+        .parent()
+        .map(|p| p.join("artist-images"))
+        .unwrap_or_else(|| PathBuf::from("artist-images"));
+    let artist_images = load_artist_images(&artist_images_dir);
+    apply_artist_images(&mut scan.library.artists, &artist_images);
     let fingerprint = library::fingerprint(&music_dir);
     println!(
         "[scan] terminé en {:.1}s — {} titres, {} albums",
@@ -718,6 +839,8 @@ async fn main() {
     let state = Arc::new(AppState {
         library: std::sync::RwLock::new(scan.library),
         covers: std::sync::RwLock::new(scan.covers),
+        artist_images: std::sync::RwLock::new(artist_images),
+        artist_images_dir,
         music_dir: music_dir.clone(),
         scan_lock: Mutex::new(()),
         fingerprint: AtomicU64::new(fingerprint),
@@ -802,6 +925,7 @@ async fn main() {
         )
         .route("/api/rescan", post(api_rescan))
         .route("/api/cover/{id}", get(api_cover))
+        .route("/api/artist-image/{id}", get(api_artist_image))
         .route("/public/cover/{id}", get(public_cover))
         .route("/api/stream/{id}", get(stream::stream_audio))
         .route("/api/health", get(api_health))
