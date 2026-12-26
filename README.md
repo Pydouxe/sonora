@@ -9,6 +9,7 @@ l'**iPhone** (et le bureau). Ta bibliothèque locale, en streaming, sans compte 
 
 - **Bibliothèque locale** : scan récursif d'un dossier (`MP3`, `FLAC`, `M4A`, `AAC`, `WAV`, `AIFF`, `OGG`, `Opus`…).
 - **Métadonnées** : titre, artiste, album, année, numéro de piste, genre et **pochettes intégrées** aux fichiers.
+- **Complétion automatique des nouveaux titres** : depuis l'application (barre latérale ou Paramètres → Bibliothèque), un bouton recherche sur YouTube et Deezer l'artiste, l'album, la date, le genre, la position, la pochette et la photo d'artiste des morceaux incomplets, sauvegarde l'original dans `~/.local/share/sonora/backups/auto-tags-<horodatage>/`, puis écrit les tags et la pochette dans le fichier sans le renommer. Les correspondances douteuses sont signalées et laissées intactes.
 - **Photos d'artistes** : récupérées depuis Deezer par `scripts/fetch-artist-images.py`, stockées dans `~/.config/sonora/artist-images/` et affichées dans la liste des artistes et leur page.
 - **Streaming efficace** : support complet des requêtes HTTP `Range` → lecture instantanée et déplacement dans le morceau, même sur iOS.
 - **Interface soignée** : accueil, titres, albums, artistes, favoris, **playlists**, recherche instantanée, file d'attente.
@@ -305,8 +306,9 @@ statistiques d'écoute**, eux, sont synchronisés par le serveur (voir plus bas)
   fichiers.
 - **Apparence** : thème sombre, clair ou automatique, six couleurs d'accent, pochettes animées,
   affichage compact, réduction des animations.
-- **Bibliothèque** : tri des titres par artiste, titre, album, année ou durée ; accès au mix du
-  jour.
+- **Bibliothèque** : tri des titres par artiste, titre, album, année ou durée ; bouton
+  « Compléter les nouveaux titres » pour rechercher et enregistrer artiste, album, pochette et
+  autres tags des morceaux incomplets ; accès au mix du jour.
 - **Statistiques** : temps d'écoute, titres lancés, favoris et artistes les plus écoutés,
   identiques sur tous les appareils. Réinitialiser efface les totaux partout.
 - **Sauvegarde** : export et import d'un fichier JSON (réglages, favoris, playlists,
@@ -562,6 +564,7 @@ src/presence.rs   état d'écoute partagé (Discord)
 src/auth.rs       mot de passe, sessions, cookies
 src/admin.rs      upload multipart, suppression, statistiques
 src/library.rs    scan du dossier, tags, pochettes, albums/artistes
+src/autotag.rs    recherche YouTube/Deezer et écriture automatique des tags/pochettes
 src/stream.rs     diffusion audio avec requêtes Range
 src/userdata.rs   favoris, playlists et statistiques d'écoute partagés entre appareils
 web/              interface (HTML/CSS/JS vanilla, zéro build) + page /admin

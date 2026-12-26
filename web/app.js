@@ -188,6 +188,9 @@
     loading: true,
     loadError: false,
     scanning: false,
+    autotagging: false,
+    autotagMessage: "",
+    autotagDetails: null,
     view: "home",
     albumId: null,
     artist: null,
@@ -2153,6 +2156,47 @@
             </div>
             <span class="count-badge">${dailyMixTracks(20).length} titres</span>
           </div>
+
+          <div class="setting">
+            <div class="setting-copy">
+              <div class="setting-name">Compléter les nouveaux titres</div>
+              <div class="setting-desc">Cherche l'artiste, l'album, l'année, le genre et la pochette des titres arrivés sans informations, puis les enregistre dans les fichiers.</div>
+            </div>
+            <div class="settings-actions autotag-actions">
+              <button class="btn ghost" type="button" data-settings-action="autotag" data-autotag-btn ${
+                state.autotagging ? "disabled" : ""
+              }><span data-autotag-label>${
+                state.autotagging ? "Recherche en cours…" : "Compléter"
+              }</span></button>
+            </div>
+          </div>
+          ${
+            state.autotagMessage || state.autotagDetails
+              ? `<div class="autotag-report" aria-live="polite">
+                  ${state.autotagMessage ? `<div class="autotag-summary">${esc(state.autotagMessage)}</div>` : ""}
+                  ${
+                    state.autotagDetails?.skippedTracks?.length
+                      ? `<details class="autotag-details"><summary>${plural(
+                          state.autotagDetails.skippedTracks.length,
+                          "titre à vérifier"
+                        )}</summary><ul>${state.autotagDetails.skippedTracks
+                          .map((item) => `<li>${esc(item)}</li>`)
+                          .join("")}</ul></details>`
+                      : ""
+                  }
+                  ${
+                    state.autotagDetails?.errors?.length
+                      ? `<details class="autotag-details"><summary>${plural(
+                          state.autotagDetails.errors.length,
+                          "erreur"
+                        )}</summary><ul>${state.autotagDetails.errors
+                          .map((item) => `<li>${esc(item)}</li>`)
+                          .join("")}</ul></details>`
+                      : ""
+                  }
+                </div>`
+              : ""
+          }
         </section>
 
         <section class="settings-card">
@@ -4008,6 +4052,72 @@
     }
   }
 
+  function updateAutotagUi() {
+    $$("[data-autotag-btn]").forEach((button) => {
+      button.disabled = state.autotagging;
+      button.classList.toggle("loading", state.autotagging);
+    });
+    $$("[data-autotag-label]").forEach((label) => {
+      label.textContent = state.autotagging
+        ? "Recherche en cours…"
+        : label.closest("#sidebarAutotag")
+          ? "Compléter les nouveaux titres"
+          : "Compléter";
+    });
+  }
+
+  async function autotagLibrary() {
+    if (state.autotagging) return;
+    state.autotagging = true;
+    state.autotagMessage = "";
+    state.autotagDetails = null;
+    updateAutotagUi();
+    if (state.view === "settings") {
+      const scroll = main.scrollTop;
+      renderMain();
+      main.scrollTop = scroll;
+    }
+    toast("Recherche des artistes, albums et pochettes…");
+
+    try {
+      const data = await apiJson("/api/autotag", { method: "POST" });
+      if (!data) throw new Error("Réponse vide");
+      if (data.updated > 0) await loadLibrary();
+      const parts = [];
+      if (data.candidates === 0) {
+        parts.push("Tous les titres sont déjà complets");
+      } else {
+        if (data.updated > 0) {
+          parts.push(plural(data.updated, "titre complété", "titres complétés"));
+        }
+        if (data.skipped > 0) parts.push(`${data.skipped} à vérifier`);
+        if (data.failed > 0) parts.push(`${plural(data.failed, "erreur")}`);
+        if (!parts.length) parts.push("Aucun titre modifié");
+      }
+      state.autotagMessage = parts.join(" · ");
+      state.autotagDetails = {
+        updatedTracks: data.updatedTracks || [],
+        skippedTracks: data.skippedTracks || [],
+        errors: data.errors || [],
+      };
+      toast(state.autotagMessage);
+    } catch (error) {
+      if (error.unauthorized) return;
+      console.error(error);
+      state.autotagMessage = error.message || "Recherche impossible";
+      state.autotagDetails = null;
+      toast(state.autotagMessage);
+    } finally {
+      state.autotagging = false;
+      updateAutotagUi();
+      if (state.view === "settings") {
+        const scroll = main.scrollTop;
+        renderMain();
+        main.scrollTop = scroll;
+      }
+    }
+  }
+
   // ----------------------------------------------------------
   // Toasts
   // ----------------------------------------------------------
@@ -4373,6 +4483,7 @@
 
     $("#rescanBtn").addEventListener("click", rescanLibrary);
     $("#sidebarRescan").addEventListener("click", rescanLibrary);
+    $("#sidebarAutotag")?.addEventListener("click", autotagLibrary);
 
     $("#searchToggle").addEventListener("click", () => {
       const open = topbar.classList.toggle("search-open");
@@ -4602,6 +4713,8 @@
         const name = action.dataset.settingsAction;
         if (name === "export") {
           exportData();
+        } else if (name === "autotag") {
+          void autotagLibrary();
         } else if (name === "install") {
           if (!installPrompt) {
             toast("Utilise le menu du navigateur pour installer Sonora");

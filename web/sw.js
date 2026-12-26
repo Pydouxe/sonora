@@ -4,7 +4,7 @@
  */
 "use strict";
 
-const CACHE = "sonora-shell-20261219-1";
+const CACHE = "sonora-shell-20261224-1";
 const SHELL = [
   "/",
   "/assets/styles.css",

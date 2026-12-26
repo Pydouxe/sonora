@@ -2,6 +2,7 @@
 
 mod admin;
 mod auth;
+mod autotag;
 mod library;
 mod presence;
 mod stream;
@@ -12,7 +13,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use auth::{Auth, Authed, admin_cookie, session_cookie};
 use axum::body::Body;
@@ -45,6 +46,7 @@ pub(crate) struct AppState {
     pub(crate) artist_images_dir: PathBuf,
     pub(crate) music_dir: PathBuf,
     pub(crate) scan_lock: Mutex<()>,
+    pub(crate) autotag_lock: Mutex<()>,
     pub(crate) fingerprint: AtomicU64,
     pub(crate) auth: Auth,
     pub(crate) ffmpeg: Option<PathBuf>,
@@ -102,7 +104,7 @@ fn scan_response(state: &AppState) -> ScanResponse {
 /// Transforme un nom d'artiste en identifiant de fichier :
 /// minuscules, accents retirés, tout ce qui n'est pas alphanumérique devient « - ».
 /// Doit rester identique à `slug()` dans `scripts/fetch-artist-images.py`.
-fn artist_slug(name: &str) -> String {
+pub(crate) fn artist_slug(name: &str) -> String {
     let mut slug = String::new();
     let mut pending_dash = false;
     for ch in name.chars() {
@@ -386,6 +388,78 @@ async fn api_rescan(State(state): State<Arc<AppState>>, _auth: Authed) -> Respon
             (StatusCode::INTERNAL_SERVER_ERROR, err).into_response()
         }
     }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AutotagResponse {
+    #[serde(flatten)]
+    summary: autotag::AutotagSummary,
+    scan: Option<ScanResponse>,
+    scan_error: Option<String>,
+}
+
+async fn api_autotag(State(state): State<Arc<AppState>>, _auth: Authed) -> Response {
+    let Ok(_guard) = state.autotag_lock.try_lock() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "Recherche déjà en cours." })),
+        )
+            .into_response();
+    };
+    let tracks = {
+        let library = state.library.read().unwrap();
+        library.tracks.clone()
+    };
+    let music_dir = state.music_dir.clone();
+    let artist_images_dir = state.artist_images_dir.clone();
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let backup_root = home_dir()
+        .join(".local/share/sonora/backups")
+        .join(format!("auto-tags-{stamp}"));
+    let summary = match tokio::task::spawn_blocking(move || {
+        autotag::run(&music_dir, &artist_images_dir, &backup_root, &tracks)
+    })
+    .await
+    {
+        Ok(summary) => summary,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("Tâche interrompue: {err}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let mut scan = None;
+    let mut scan_error = None;
+    if summary.updated > 0 {
+        match rescan(&state).await {
+            Ok(res) => {
+                println!(
+                    "[scan] {} titres, {} albums en {:.1}s",
+                    res.tracks, res.albums, res.duration
+                );
+                scan = Some(res);
+            }
+            Err(err) => {
+                eprintln!("[scan] échec après autotag: {err}");
+                scan_error = Some(err);
+            }
+        }
+    }
+    no_store(
+        Json(AutotagResponse {
+            summary,
+            scan,
+            scan_error,
+        })
+        .into_response(),
+    )
 }
 
 async fn api_cover(
@@ -843,6 +917,7 @@ async fn main() {
         artist_images_dir,
         music_dir: music_dir.clone(),
         scan_lock: Mutex::new(()),
+        autotag_lock: Mutex::new(()),
         fingerprint: AtomicU64::new(fingerprint),
         auth: Auth::new(
             password.clone(),
@@ -924,6 +999,7 @@ async fn main() {
             post(userdata::toggle_playlist_track),
         )
         .route("/api/rescan", post(api_rescan))
+        .route("/api/autotag", post(api_autotag))
         .route("/api/cover/{id}", get(api_cover))
         .route("/api/artist-image/{id}", get(api_artist_image))
         .route("/public/cover/{id}", get(public_cover))

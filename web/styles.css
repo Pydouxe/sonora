@@ -441,6 +441,70 @@ p {
   animation: spin 0.9s linear infinite;
 }
 
+.refresh-link:disabled {
+  opacity: 0.65;
+  cursor: progress;
+}
+
+.autotag-actions {
+  margin-top: 0;
+  flex: none;
+}
+
+.autotag-report {
+  margin-top: 16px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid var(--line);
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.autotag-summary {
+  color: var(--text);
+  font-weight: 550;
+}
+
+.autotag-details {
+  margin-top: 8px;
+}
+
+.autotag-details summary {
+  cursor: pointer;
+  color: var(--accent);
+  font-weight: 550;
+}
+
+.autotag-details ul {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 4px;
+}
+
+.autotag-report + .autotag-report {
+  margin-top: 8px;
+}
+
+.autotag-report:empty {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .refresh-link.loading .ico,
+  #rescanBtn.loading .ico {
+    animation: none;
+  }
+}
+
+.autotag-report {
+  overflow-wrap: anywhere;
+}
+
+.autotag-details li {
+  line-height: 1.4;
+}
 @keyframes spin {
   to {
     transform: rotate(360deg);
